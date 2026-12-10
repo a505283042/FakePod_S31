@@ -35,3 +35,7 @@ axp2101_pwrkey_event_t axp2101_take_pwrkey_event(void);
 
 // 清除 PMU 中断状态
 esp_err_t axp2101_clear_irq(void);
+
+// 软件关机：写 AXP2101 关机命令，PMU 断开所有输出（等效长按电源键关机）。
+// 调用前必须确保 NVS 现场已落盘；关机后需按电源键重新开机。
+esp_err_t axp2101_power_off(void);

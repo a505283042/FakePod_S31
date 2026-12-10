@@ -12,6 +12,7 @@
 #include "player/player_control.h"
 #include "device_settings.h"
 #include "screen_lock_simple.h"
+#include "sleep_service.h"
 #include "app/app_manager.h"
 #include "app/video_app.h"
 #include "usb_storage_service.h"
@@ -158,6 +159,7 @@ void power_service_update()
     }
 
     screen_lock_simple_notify_user_activity();
+    sleep_service_notify_user_activity();
 
     if (event == AXP2101_PWRKEY_SHORT) {
         power_handle_short_press();

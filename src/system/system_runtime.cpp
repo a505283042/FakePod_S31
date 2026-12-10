@@ -26,6 +26,7 @@
 #include "battery_service.h"
 #include "motion_service.h"
 #include "screen_lock_simple.h"
+#include "sleep_service.h"
 #include "usb_storage_service.h"
 
 static const char *TAG = "运行期";
@@ -344,6 +345,11 @@ void system_runtime_update()
     const esp_err_t auxkey_ret = gpio0_service_init();
     if (auxkey_ret != ESP_OK) {
         ESP_LOGW(TAG, "GPIO0 辅助键（音量/切歌 + 锁/AOD/熄屏长按）不可用：%s", esp_err_to_name(auxkey_ret));
+    }
+
+    const esp_err_t sleep_ret = sleep_service_init();
+    if (sleep_ret != ESP_OK) {
+        ESP_LOGW(TAG, "睡眠关机服务初始化失败：%s；睡眠定时功能不可用", esp_err_to_name(sleep_ret));
     }
 
     // R46.0.67：SpectrumFFT 继续按需创建；离开频谱页后进入2秒 Grace 复用窗口，

@@ -22,6 +22,9 @@ constexpr uint8_t REG_INTSTS2 = 0x49;
 constexpr uint8_t REG_INTSTS3 = 0x4A;
 constexpr uint8_t REG_BAT_DET_CTRL = 0x68;
 constexpr uint8_t REG_BAT_PERCENT = 0xA4;
+// 软件关机命令（AXP2101 与 XPowersLib 一致：0x10 写 0x01 触发 PMU 断电）
+constexpr uint8_t REG_POWER_OFF = 0x10;
+constexpr uint8_t POWER_OFF_CMD = 0x01;
 
 constexpr uint8_t EXPECTED_CHIP_ID = 0x4A;
 constexpr uint8_t STATUS1_BAT_PRESENT = 1U << 3;
@@ -206,6 +209,16 @@ axp2101_pwrkey_event_t axp2101_take_pwrkey_event()
         (void)axp2101_clear_irq();
     }
     return event;
+}
+
+esp_err_t axp2101_power_off()
+{
+    if (!g_ready) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    ESP_LOGW(TAG, "发送软件关机命令（REG 0x%02X=0x%02X），按电源键重新开机",
+        REG_POWER_OFF, POWER_OFF_CMD);
+    return write_reg(REG_POWER_OFF, POWER_OFF_CMD);
 }
 
 esp_err_t axp2101_clear_irq()
