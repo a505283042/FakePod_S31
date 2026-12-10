@@ -25,6 +25,8 @@
 #include "wifi_service.h"
 #include "app/video_app.h"
 #include "app/visual_music_app.h"
+#include "sleep_service.h"
+#include "device_settings.h"
 #if defined(CONFIG_BT_BLUEDROID_ENABLED) && CONFIG_BT_BLUEDROID_ENABLED && \
     defined(CONFIG_BT_BLE_ENABLED) && CONFIG_BT_BLE_ENABLED && \
     defined(CONFIG_BT_GATTS_ENABLE) && CONFIG_BT_GATTS_ENABLE && \
@@ -290,6 +292,9 @@ static const char *control_command_name(uint8_t command)
         case 0x15U: return "息屏";
         case 0x16U: return "磁带封面位置";
         case 0x17U: return "频谱样式";
+        case 0x19U: return "睡眠关机定时";
+        case 0x1AU: return "屏幕亮度";
+        case 0x1BU: return "音频输出模式";
         default: return "未知";
     }
 }
@@ -298,6 +303,49 @@ static bool music_remote_ui_available()
 {
     return app_manager_foreground() == AppId::Music &&
         !visual_music_app_remote_control_active() && !video_app_remote_control_active();
+}
+
+// DeviceAudioOutputMode 与 AudioOutputMode 枚举顺序不同，必须显式映射。
+static AudioOutputMode audio_mode_from_device(DeviceAudioOutputMode mode)
+{
+    switch (mode) {
+        case DeviceAudioOutputMode::HighImpedanceHeadphones:
+            return AudioOutputMode::HighImpedanceHeadphones;
+        case DeviceAudioOutputMode::LineOut:
+            return AudioOutputMode::LineOut;
+        case DeviceAudioOutputMode::NormalHeadphones:
+        default:
+            return AudioOutputMode::NormalHeadphones;
+    }
+}
+
+// 远程设置屏幕亮度：持久化 + 立即应用（screen_lock 内部仅置 pending，线程安全）。
+static bool remote_set_brightness(uint8_t level)
+{
+    if (level < 5U || level > 100U) return false;
+    const esp_err_t persist = device_settings_set_brightness_level(level);
+    if (persist == ESP_OK) (void)screen_lock_simple_set_normal_brightness(level);
+    return persist == ESP_OK;
+}
+
+// 远程设置音频输出模式：先切硬件，成功后持久化；持久化失败回滚硬件，保证三者一致。
+static bool remote_set_audio_output_mode(uint8_t raw)
+{
+    if (raw > static_cast<uint8_t>(DeviceAudioOutputMode::HighImpedanceHeadphones)) return false;
+    const DeviceAudioOutputMode requested = static_cast<DeviceAudioOutputMode>(raw);
+    DeviceSettingsSnapshot before = {};
+    (void)device_settings_get_snapshot(&before);
+    if (before.audio_output_mode == requested) return true;
+
+    const bool audio_ok = audio_service_set_output_mode(audio_mode_from_device(requested), true);
+    esp_err_t persist_ret = ESP_FAIL;
+    if (audio_ok) {
+        persist_ret = device_settings_set_audio_output_mode(requested);
+        if (persist_ret != ESP_OK) {
+            (void)audio_service_set_output_mode(audio_mode_from_device(before.audio_output_mode), true);
+        }
+    }
+    return audio_ok && persist_ret == ESP_OK;
 }
 
 static bool execute_control_command(uint8_t command, uint8_t value = 0U)
@@ -345,6 +393,9 @@ static bool execute_control_command(uint8_t command, uint8_t value = 0U)
         case 0x15U: return music_remote_ui_available() && screen_lock_simple_remote_request(4U);
         case 0x16U: return value <= 1U && music_remote_ui_available() && player_home_remote_request_cover_shift(value);
         case 0x17U: return value <= 2U && music_remote_ui_available() && player_home_remote_request_spectrum_style(value);
+        case 0x19U: return sleep_service_set_timer_minutes(value);  // 系统设置，不要求音乐前台
+        case 0x1AU: return remote_set_brightness(value);            // 系统设置：屏幕亮度
+        case 0x1BU: return remote_set_audio_output_mode(value);     // 系统设置：音频输出模式
         default: return false;
     }
 }
@@ -728,6 +779,12 @@ static uint8_t g_last_visual_status[4] = {0xFFU, 0, 0, 0};
 static TickType_t g_visual_resend_due = 0;
 static uint8_t g_last_seek_status[19] = {0xFFU};
 static TickType_t g_seek_resend_due = 0;
+static uint8_t g_last_sleep_timer_status[3] = {0xFFU, 0, 0};
+static TickType_t g_sleep_timer_resend_due = 0;
+static uint8_t g_last_brightness_status[3] = {0xFFU, 0, 0};
+static TickType_t g_brightness_resend_due = 0;
+static uint8_t g_last_output_mode_status[3] = {0xFFU, 0, 0};
+static TickType_t g_output_mode_resend_due = 0;
 static TickType_t g_aux_check_due = 0;
 
 static void build_remote_ui_status(uint8_t packet[6])
@@ -798,6 +855,51 @@ static void update_phone_state_notify(TickType_t now)
         if (notify_phone_event(conn_handle, visual_status, sizeof(visual_status)) == 0) {
             memcpy(g_last_visual_status, visual_status, sizeof(visual_status));
             g_visual_resend_due = now + pdMS_TO_TICKS(15000);
+        }
+        return;
+    }
+
+    // 睡眠关机定时（运行时状态）：变化即推、15s 重发。APP 据此显示当前档位。
+    const uint8_t sleep_timer_status[3] = {
+        0x08U, kPhoneEventProtocolVersion, sleep_service_get_timer_minutes()};
+    if (memcmp(sleep_timer_status, g_last_sleep_timer_status, sizeof(sleep_timer_status)) != 0 ||
+        g_sleep_timer_resend_due == 0 || tick_due(now, g_sleep_timer_resend_due)) {
+        if (notify_phone_event(conn_handle, sleep_timer_status, sizeof(sleep_timer_status)) == 0) {
+            memcpy(g_last_sleep_timer_status, sleep_timer_status, sizeof(sleep_timer_status));
+            g_sleep_timer_resend_due = now + pdMS_TO_TICKS(15000);
+        }
+        return;
+    }
+
+    // 屏幕亮度 / 音频输出模式（持久化设置）：变化即推、15s 重发。
+    // 设备端设置页手动修改也会同步推送到 APP，保持两端一致。
+    DeviceSettingsSnapshot dev_snap = {};
+    const bool have_dev_snap = device_settings_get_snapshot(&dev_snap);
+    uint8_t brightness_level = 0U;
+    uint8_t output_mode_raw = 0U;
+    if (have_dev_snap) {
+        brightness_level = dev_snap.brightness_level;
+        output_mode_raw = static_cast<uint8_t>(dev_snap.audio_output_mode);
+    }
+
+    const uint8_t brightness_status[3] = {
+        0x09U, kPhoneEventProtocolVersion, brightness_level};
+    if (memcmp(brightness_status, g_last_brightness_status, sizeof(brightness_status)) != 0 ||
+        g_brightness_resend_due == 0 || tick_due(now, g_brightness_resend_due)) {
+        if (notify_phone_event(conn_handle, brightness_status, sizeof(brightness_status)) == 0) {
+            memcpy(g_last_brightness_status, brightness_status, sizeof(brightness_status));
+            g_brightness_resend_due = now + pdMS_TO_TICKS(15000);
+        }
+        return;
+    }
+
+    const uint8_t output_mode_status[3] = {
+        0x0AU, kPhoneEventProtocolVersion, output_mode_raw};
+    if (memcmp(output_mode_status, g_last_output_mode_status, sizeof(output_mode_status)) != 0 ||
+        g_output_mode_resend_due == 0 || tick_due(now, g_output_mode_resend_due)) {
+        if (notify_phone_event(conn_handle, output_mode_status, sizeof(output_mode_status)) == 0) {
+            memcpy(g_last_output_mode_status, output_mode_status, sizeof(output_mode_status));
+            g_output_mode_resend_due = now + pdMS_TO_TICKS(15000);
         }
         return;
     }
@@ -986,6 +1088,22 @@ static int execute_control_write(
         if (payload_len != 2U || payload[1] > 3U) return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
     } else if (command == 0x16U || command == 0x17U) {
         if (payload_len != 2U || payload[1] > (command == 0x16U ? 1U : 2U)) return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
+    } else if (command == 0x19U) {
+        if (payload_len != 2U) return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
+        switch (payload[1]) {
+            case 0U: case 30U: case 60U: case 90U: case 120U: break;
+            default: return BLE_ATT_ERR_UNLIKELY;
+        }
+    } else if (command == 0x1AU) {
+        // 屏幕亮度：5~100%，0 保留给熄屏由 screen_lock 独立控制。
+        if (payload_len != 2U) return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
+        if (payload[1] < 5U || payload[1] > 100U) return BLE_ATT_ERR_UNLIKELY;
+    } else if (command == 0x1BU) {
+        // 音频输出模式：0=普通耳机 1=线路输出 2=高阻耳机。
+        if (payload_len != 2U || payload[1] >
+            static_cast<uint8_t>(DeviceAudioOutputMode::HighImpedanceHeadphones)) {
+            return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
+        }
     } else if (payload_len != 1U ||
         !((command >= 0x01U && command <= 0x05U) ||
           (command >= 0x12U && command <= 0x15U))) {
@@ -1915,6 +2033,12 @@ static void ble_gatts_event_handler(esp_gatts_cb_event_t event, esp_gatt_if_t ga
             g_last_seek_status[0] = 0xFFU;
             g_last_visual_status[0] = 0xFFU;
             g_last_remote_ui_status[0] = 0xFFU; // New BLE session must receive its own UI snapshot.
+            g_last_sleep_timer_status[0] = 0xFFU;
+            g_sleep_timer_resend_due = 0;
+            g_last_brightness_status[0] = 0xFFU;
+            g_brightness_resend_due = 0;
+            g_last_output_mode_status[0] = 0xFFU;
+            g_output_mode_resend_due = 0;
             set_state_locked(BleRemoteState::Connected);
             portEXIT_CRITICAL(&g_lock);
             memcpy(g_peer_bda, param->connect.remote_bda, sizeof(esp_bd_addr_t));
