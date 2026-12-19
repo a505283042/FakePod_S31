@@ -1,6 +1,7 @@
 #include "lyrics_view.h"
 
 #include <stdio.h>
+#include <string.h>
 
 #include "audio_service.h"
 #include "board_pins.h"
@@ -11,12 +12,14 @@
 #include "gesture/gesture_router.h"
 #include "input/touch_input.h"
 #include "lyrics_service.h"
+#include "system/bt_audio_avrc.h"
 #include "nas_library_source.h"
 #include "lyrics_text_layout.h"
 #include "media_catalog_v2.h"
 #include "player_control.h"
 #include "player_state.h"
 #include "system/screen_lock_simple.h"
+#include "system/bt_audio_avrc.h"
 #include "screens/cassette_view.h"
 #include "ui_common.h"
 
@@ -217,9 +220,10 @@ static void lyrics_view_mode_icon_draw_cb(lv_event_t *event)
 
     lv_draw_line_dsc_t line = {};
     lv_draw_line_dsc_init(&line);
-    line.color = lv_color_hex(0xF5F7FA);
+    // 蓝牙接收时循环模式由手机决定，AVRCP 无法同步读取/设置，图标置灰不可点。
+    line.color = lv_color_hex(bt_audio_avrc_is_sink_mode() ? 0x5B6270 : 0xF5F7FA);
     line.width = 3;
-    line.opa = LV_OPA_COVER;
+    line.opa = bt_audio_avrc_is_sink_mode() ? LV_OPA_60 : LV_OPA_COVER;
     line.round_start = 1U;
     line.round_end = 1U;
 
@@ -573,6 +577,40 @@ static void lyrics_view_overlay_progress_sync(
     lyrics_view_overlay_update_time(estimated_position_ms, total_ms);
 }
 
+// 蓝牙接收时控制栏也要显示手机进度：AVRCP 不支持拖动，进度条保持禁用，
+// 只跟随播放位置。按整秒去重，避免每个 tick 重绘半透明控制层。
+static void lyrics_view_overlay_time_set_if_changed(lv_obj_t *label, uint64_t ms)
+{
+    if (label == nullptr) {
+        return;
+    }
+    char text[24] = {};
+    lyrics_view_format_time(ms, text, sizeof(text));
+    const char *current = lv_label_get_text(label);
+    if (current == nullptr || strcmp(current, text) != 0) {
+        lv_label_set_text(label, text);
+    }
+}
+
+static void lyrics_view_overlay_progress_sync_phone(const BtAudioAvrcSnapshot &phone)
+{
+    if (g_overlay_progress == nullptr) {
+        return;
+    }
+    lyrics_view_overlay_progress_set_enabled(false);
+    static uint32_t last_phone_second = UINT32_MAX;
+    const uint32_t phone_second = static_cast<uint32_t>(phone.position_ms / 1000U);
+    if (phone_second == last_phone_second) {
+        return;
+    }
+    last_phone_second = phone_second;
+    lv_slider_set_value(g_overlay_progress,
+        lyrics_view_progress_value_from_ms(phone.position_ms, phone.duration_ms),
+        LV_ANIM_OFF);
+    lyrics_view_overlay_time_set_if_changed(g_overlay_current_time, phone.position_ms);
+    lyrics_view_overlay_time_set_if_changed(g_overlay_total_time, phone.duration_ms);
+}
+
 static void lyrics_view_overlay_progress_cb(lv_event_t *event)
 {
     if (event == nullptr || g_overlay_progress == nullptr) {
@@ -690,6 +728,10 @@ static void lyrics_view_overlay_mode_cb(lv_event_t *event)
 {
     if (event == nullptr || lv_event_get_code(event) != LV_EVENT_CLICKED ||
         !g_overlay_visible || lyrics_view_click_suppressed()) {
+        return;
+    }
+    // 蓝牙接收：循环/随机由手机侧控制，AVRCP 无法读写，禁止在设备上切换。
+    if (bt_audio_avrc_is_sink_mode()) {
         return;
     }
 
@@ -917,7 +959,12 @@ static void lyrics_view_apply_ready_window(const LyricsWindowSnapshot &window, b
                 sizeof(formatted));
             display_text = formatted;
         }
-        lv_label_set_text(g_lines[i], display_text);
+        // 手机歌词只占中间一行，其余四行长期为空；重复写空串会让整片歌词区域
+        // 每次都重绘，所以只写内容真正变化的行。
+        const char *current_text = lv_label_get_text(g_lines[i]);
+        if (current_text == nullptr || strcmp(current_text, display_text) != 0) {
+            lv_label_set_text(g_lines[i], display_text);
+        }
         lyrics_view_apply_line_role(i, new_layout, line.current);
     }
 
@@ -988,6 +1035,72 @@ static void lyrics_view_apply_window_state(
 
 static bool g_requested_is_nas = false;
 static uint32_t g_requested_generation = 0U;
+
+// 蓝牙接收时手机用「车载歌词」把当前歌词行写进 AVRCP title。
+// 歌词页此时不读本地 LRC，只把 title 作为单行歌词居中显示。
+// 画面只在文字真正变化时更新：手机周期性重报 metadata 会让 revision 反复 +1，
+// 但内容不变时不应重绘，否则整页看起来一直在闪。
+static bool g_phone_lyrics_applied = false;
+static char g_phone_lyric_text[LYRICS_VIEW_TEXT_BYTES] = {};
+static char g_phone_artist_text[96] = {};
+static char g_phone_album_text[96] = {};
+
+// 每换一句歌词 AVRCP 都会重新上报 title，metadata_revision 随之变化。
+// 标题/歌手文字其实没变，重复 lv_label_set_text 会让整块标签重绘，表现为闪烁。
+static void lyrics_view_label_set_text_if_changed(lv_obj_t *label, const char *text)
+{
+    if (label == nullptr) {
+        return;
+    }
+    const char *safe = text != nullptr ? text : "";
+    const char *current = lv_label_get_text(label);
+    if (current == nullptr || strcmp(current, safe) != 0) {
+        lv_label_set_text(label, safe);
+    }
+}
+
+static void lyrics_view_apply_phone_snapshot(const BtAudioAvrcSnapshot &phone)
+{
+    const bool same_title = strcmp(g_phone_lyric_text, phone.title) == 0;
+    const bool same_artist = strcmp(g_phone_artist_text, phone.artist) == 0;
+    const bool same_album = strcmp(g_phone_album_text, phone.album) == 0;
+    if (g_phone_lyrics_applied && same_title && same_artist && same_album) {
+        return;
+    }
+    g_phone_lyrics_applied = true;
+
+    if (!same_artist) {
+        snprintf(g_phone_artist_text, sizeof(g_phone_artist_text), "%s", phone.artist);
+        lyrics_view_label_set_text_if_changed(
+            g_title, phone.artist[0] != '\0' ? phone.artist : "蓝牙接收");
+    }
+    if (!same_album) {
+        snprintf(g_phone_album_text, sizeof(g_phone_album_text), "%s", phone.album);
+        lyrics_view_label_set_text_if_changed(
+            g_artist, phone.album[0] != '\0' ? phone.album : "手机蓝牙音频");
+    }
+    if (same_title) {
+        return;
+    }
+    snprintf(g_phone_lyric_text, sizeof(g_phone_lyric_text), "%s", phone.title);
+
+    if (phone.title[0] == '\0') {
+        lyrics_view_clear_lines();
+        if (g_status != nullptr) {
+            lv_label_set_text(g_status, "等待手机歌词");
+            lv_obj_remove_flag(g_status, LV_OBJ_FLAG_HIDDEN);
+        }
+        return;
+    }
+
+    LyricsWindowSnapshot window = {};
+    window.state = LyricsLoadState::Ready;
+    window.track_index = UINT32_MAX;
+    snprintf(window.lines[2].text, sizeof(window.lines[2].text), "%s", phone.title);
+    window.lines[2].valid = true;
+    window.lines[2].current = true;
+    lyrics_view_apply_ready_window(window, false);
+}
 
 static void lyrics_view_request_if_needed(uint32_t track_index)
 {
@@ -1095,6 +1208,47 @@ static void lyrics_view_timer_cb(lv_timer_t *timer)
     if (screen_action_menu_is_open()) {
         return;
     }
+
+    // 蓝牙接收：手机不提供 LRC，歌词行来自 AVRCP title（车载歌词）。
+    // 这里不读本地歌词服务，避免继续显示上一首本地歌曲的歌词。
+    static bool overlay_mode_gray_painted = false;
+    if (bt_audio_avrc_is_sink_mode()) {
+        if (!overlay_mode_gray_painted) {
+            // 切入蓝牙接收时把循环模式按钮重绘为置灰态。
+            overlay_mode_gray_painted = true;
+            if (g_overlay_mode_button != nullptr) {
+                lv_obj_invalidate(g_overlay_mode_button);
+            }
+        }
+        BtAudioAvrcSnapshot phone = {};
+        if (bt_audio_avrc_get_snapshot(&phone)) {
+            lyrics_view_apply_phone_snapshot(phone);
+            if (g_time != nullptr) {
+                char current[24] = {};
+                char total[24] = {};
+                char line[56] = {};
+                lyrics_view_format_time(phone.position_ms, current, sizeof(current));
+                lyrics_view_format_time(phone.duration_ms, total, sizeof(total));
+                snprintf(line, sizeof(line), "%s / %s", current, total);
+                lyrics_view_label_set_text_if_changed(g_time, line);
+            }
+            if (g_overlay_visible) {
+                lyrics_view_overlay_progress_sync_phone(phone);
+                if (g_overlay_play_symbol != nullptr) {
+                    lv_label_set_text(g_overlay_play_symbol,
+                        phone.playing ? LV_SYMBOL_PAUSE : LV_SYMBOL_PLAY);
+                }
+            }
+        }
+        return;
+    }
+
+    // 离开蓝牙接收后清空手机歌词身份，避免下次进入时复用旧画面。
+    overlay_mode_gray_painted = false;
+    g_phone_lyrics_applied = false;
+    g_phone_lyric_text[0] = '\0';
+    g_phone_artist_text[0] = '\0';
+    g_phone_album_text[0] = '\0';
 
     if (!lyrics_service_is_ready()) {
         if (g_status != nullptr) {
@@ -1364,6 +1518,16 @@ void lyrics_view_open()
     lv_obj_remove_flag(g_root, LV_OBJ_FLAG_HIDDEN);
     lv_obj_move_foreground(g_root);
     screen_lock_simple_raise();
+    if (bt_audio_avrc_is_sink_mode()) {
+        // 蓝牙接收没有本地 Track：不请求本地 LRC，直接按手机 title 刷新一次。
+        g_phone_lyrics_applied = false;
+        g_phone_lyric_text[0] = '\0';
+        g_phone_artist_text[0] = '\0';
+        g_phone_album_text[0] = '\0';
+        lyrics_view_timer_cb(nullptr);
+        UI_PAGE_INTERACTION_LOGI("打开歌词页：蓝牙接收（车载歌词）");
+        return;
+    }
     const uint32_t track = lyrics_view_current_track();
     lyrics_view_refresh_header(track);
     lyrics_view_request_if_needed(track);

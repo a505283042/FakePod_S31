@@ -96,16 +96,17 @@ bool bt_phone_cover_mark_unavailable(uint32_t epoch)
 bool bt_phone_cover_render_failed(uint32_t image_revision)
 {
     if (image_revision == 0U || !lock()) return false;
-    const bool changed = s_ready.ready &&
+    // 只报告本次 Surface 合成失败，不能清空 s_ready：手机封面的压缩数据仍在
+    // 内存里，失败往往只是暂时的 PSRAM 不足。清空会让后续重试无法再取到图像，
+    // 表现为切页回来封面永久丢失（只剩磁带壳配色）。
+    const bool matched = s_ready.ready &&
         s_ready.image_revision == image_revision;
-    if (changed) {
-        s_ready = {};
-        s_ready.unavailable = true;
-        ESP_LOGW(TAG, "Phone cover Surface decode failed revision=%lu",
+    unlock();
+    if (matched) {
+        ESP_LOGW(TAG, "Phone cover Surface decode failed revision=%lu (kept for retry)",
             static_cast<unsigned long>(image_revision));
     }
-    unlock();
-    return changed;
+    return matched;
 }
 
 bool bt_phone_cover_begin(BtPhoneCoverSource source, uint32_t epoch, size_t expected_bytes)

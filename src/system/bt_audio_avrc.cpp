@@ -250,23 +250,39 @@ static void ct_callback(esp_avrc_ct_cb_event_t event, esp_avrc_ct_cb_param_t *pa
     case ESP_AVRC_CT_METADATA_RSP_EVT: {
         const auto &m = param->meta_rsp;
 #if defined(CONFIG_BT_AVRCP_CT_COVER_ART_ENABLED) && CONFIG_BT_AVRCP_CT_COVER_ART_ENABLED
-        const uint32_t cover_epoch = m.attr_id == ESP_AVRC_MD_ATTR_COVER_ART
-            ? bt_phone_cover_track_epoch() : 0U;
+        // 车载歌词每句都会发 TRACK_CHANGE 触发元数据刷新；封面句柄没变时不应清空
+        // 或重新拉取封面，否则首页/磁带页的大封面会跟着闪。按句柄去重。
+        bool cover_handle_changed = false;
+        if (m.attr_id == ESP_AVRC_MD_ATTR_COVER_ART &&
+            m.attr_text != nullptr &&
+            m.attr_length == ESP_AVRC_CA_IMAGE_HANDLE_LEN) {
+            portENTER_CRITICAL(&s_lock);
+            cover_handle_changed = s_active && s_connected &&
+                (!s_cover_handle_ready ||
+                 memcmp(s_cover_handle, m.attr_text,
+                     ESP_AVRC_CA_IMAGE_HANDLE_LEN) != 0);
+            portEXIT_CRITICAL(&s_lock);
+            // 封面模块用互斥量，不能在 AVRCP 自旋锁内调用。
+            if (cover_handle_changed) bt_phone_cover_track_changed();
+        }
+        const uint32_t cover_epoch =
+            cover_handle_changed ? bt_phone_cover_track_epoch() : 0U;
 #endif
         portENTER_CRITICAL(&s_lock);
         if (s_active && s_connected) {
             // ESP-IDF 6.1 meta_rsp.attr_id is esp_avrc_md_attr_mask_t
             // (0x01 title, 0x02 artist, 0x04 album, 0x40 time, 0x80 cover).
-            if (m.attr_id == ESP_AVRC_MD_ATTR_TITLE) copy_string(s_snapshot.title,
-                sizeof(s_snapshot.title), m.attr_text, m.attr_length);
+            if (m.attr_id == ESP_AVRC_MD_ATTR_TITLE) {
+                // 空字符串多为过渡响应：保留上一句有效歌词，避免标题区闪烁。
+                if (m.attr_length > 0) copy_string(s_snapshot.title,
+                    sizeof(s_snapshot.title), m.attr_text, m.attr_length);
+            }
 #if defined(CONFIG_BT_AVRCP_CT_COVER_ART_ENABLED) && CONFIG_BT_AVRCP_CT_COVER_ART_ENABLED
             else if (m.attr_id == ESP_AVRC_MD_ATTR_COVER_ART &&
                      m.attr_text != nullptr &&
                      m.attr_length == ESP_AVRC_CA_IMAGE_HANDLE_LEN) {
-                const bool changed_handle = !s_cover_handle_ready ||
-                    memcmp(s_cover_handle, m.attr_text, ESP_AVRC_CA_IMAGE_HANDLE_LEN) != 0 ||
-                    s_cover_epoch != cover_epoch;
-                if (changed_handle) {
+                // 同一句柄重复上报（歌词刷新触发的元数据刷新）直接忽略。
+                if (cover_handle_changed) {
                     memcpy(s_cover_handle, m.attr_text, ESP_AVRC_CA_IMAGE_HANDLE_LEN);
                     s_cover_handle_ready = true;
                     s_cover_handle_requested = false;
@@ -281,23 +297,43 @@ static void ct_callback(esp_avrc_ct_cb_event_t event, esp_avrc_ct_cb_param_t *pa
                 }
             }
 #endif
-            else if (m.attr_id == ESP_AVRC_MD_ATTR_ARTIST) copy_string(s_snapshot.artist,
-                sizeof(s_snapshot.artist), m.attr_text, m.attr_length);
-            else if (m.attr_id == ESP_AVRC_MD_ATTR_ALBUM) copy_string(s_snapshot.album,
-                sizeof(s_snapshot.album), m.attr_text, m.attr_length);
+            else if (m.attr_id == ESP_AVRC_MD_ATTR_ARTIST) {
+                if (m.attr_length > 0) copy_string(s_snapshot.artist,
+                    sizeof(s_snapshot.artist), m.attr_text, m.attr_length);
+            }
+            else if (m.attr_id == ESP_AVRC_MD_ATTR_ALBUM) {
+                if (m.attr_length > 0) copy_string(s_snapshot.album,
+                    sizeof(s_snapshot.album), m.attr_text, m.attr_length);
+            }
             else if (m.attr_id == ESP_AVRC_MD_ATTR_PLAYING_TIME &&
                      m.attr_text != nullptr && m.attr_length > 0) {
                 char duration[16] = {};
                 copy_string(duration, sizeof(duration), m.attr_text, m.attr_length);
-                s_snapshot.duration_ms = static_cast<uint32_t>(strtoul(duration, nullptr, 10));
+                // 部分手机在未知/过渡阶段会回报 0；不能覆盖已知总时长，
+                // 否则磁带量/进度会在 0 与真实值之间反复横跳。
+                const uint32_t parsed =
+                    static_cast<uint32_t>(strtoul(duration, nullptr, 10));
+                if (parsed > 0U)
+                    s_snapshot.duration_ms = parsed;
             }
             s_snapshot.metadata_valid = s_snapshot.title[0] != '\0' ||
                 s_snapshot.artist[0] != '\0';
             ++s_snapshot.metadata_revision;
         }
         portEXIT_CRITICAL(&s_lock);
-        if (m.attr_id == ESP_AVRC_MD_ATTR_TITLE) ESP_LOGI(TAG,
-            "AVRCP_META title received bytes=%d", m.attr_length);
+        if (m.attr_id == ESP_AVRC_MD_ATTR_TITLE ||
+            m.attr_id == ESP_AVRC_MD_ATTR_ARTIST ||
+            m.attr_id == ESP_AVRC_MD_ATTR_ALBUM) {
+            // 诊断用：确认手机在 TITLE/ARTIST/ALBUM 里分别放了什么。
+            char preview[64] = {};
+            if (m.attr_text != nullptr && m.attr_length > 0) {
+                const size_t n = static_cast<size_t>(m.attr_length) < sizeof(preview) - 1U
+                    ? static_cast<size_t>(m.attr_length) : sizeof(preview) - 1U;
+                memcpy(preview, m.attr_text, n);
+            }
+            ESP_LOGI(TAG, "AVRCP_META id=0x%02x len=%d text=\"%s\"",
+                static_cast<unsigned>(m.attr_id), m.attr_length, preview);
+        }
         // A received cover handle is NOT the image itself; it is required for
         // establishing the OBEX/BIP cover-art data connection.
         if (m.attr_id == ESP_AVRC_MD_ATTR_COVER_ART) ESP_LOGI(TAG,
@@ -321,7 +357,9 @@ static void ct_callback(esp_avrc_ct_cb_event_t event, esp_avrc_ct_cb_param_t *pa
             if (known_position)
                 s_snapshot.position_ms = param->play_status_rsp.song_position;
             s_position_tick = known_position ? xTaskGetTickCount() : 0U;
-            if (param->play_status_rsp.song_length != UINT32_MAX)
+            // 0 表示“总长未知”，与 UINT32_MAX 同样不能覆盖已获得的有效时长。
+            if (param->play_status_rsp.song_length != UINT32_MAX &&
+                param->play_status_rsp.song_length > 0U)
                 s_snapshot.duration_ms = param->play_status_rsp.song_length;
             ++s_snapshot.playback_revision;
         }
@@ -329,39 +367,20 @@ static void ct_callback(esp_avrc_ct_cb_event_t event, esp_avrc_ct_cb_param_t *pa
         break;
     }
     case ESP_AVRC_CT_CHANGE_NOTIFY_EVT: {
-        const bool track_changed = param->change_ntf.event_id == ESP_AVRC_RN_TRACK_CHANGE;
-        if (track_changed) bt_phone_cover_track_changed();
-#if defined(CONFIG_BT_AVRCP_CT_COVER_ART_ENABLED) && CONFIG_BT_AVRCP_CT_COVER_ART_ENABLED
-        const uint32_t cover_epoch = track_changed ? bt_phone_cover_track_epoch() : 0U;
-#endif
         portENTER_CRITICAL(&s_lock);
         if (s_active && s_connected) {
             const uint8_t evt = param->change_ntf.event_id;
             if (evt == ESP_AVRC_RN_TRACK_CHANGE) {
-#if defined(CONFIG_BT_AVRCP_CT_COVER_ART_ENABLED) && CONFIG_BT_AVRCP_CT_COVER_ART_ENABLED
-                s_cover_handle_ready = false;
-                s_cover_fetch_pending = false;
-                // The old OBEX transfer may still be in flight: drain, do not
-                // launch a new request until its final callback or timeout.
-                if (s_cover_fetching) s_cover_discard_active = true;
-                s_cover_handle_requested = false;
-                s_cover_thumbnail_retries = 0U;
-                s_cover_terminal_failure = false;
-                s_cover_epoch_started = xTaskGetTickCount();
-                s_cover_epoch = cover_epoch;
-#endif
+                // 封面不在这里清空：车载歌词会随每句歌词重发 TRACK_CHANGE，
+                // 清空会导致封面反复回到缺省标签。封面改为按句柄去重更新。
                 s_last_cover_submitted = 0U;
-                s_snapshot.title[0] = '\0';
-                s_snapshot.artist[0] = '\0';
-                s_snapshot.album[0] = '\0';
-                s_snapshot.metadata_valid = false;
-                s_snapshot.duration_ms = 0U;
-                s_snapshot.position_ms = 0U;
-                s_position_tick = 0;
+                // 手机启用「车载歌词」时会随每句歌词重发 TRACK_CHANGE 触发元数据刷新。
+                // 这里不能把 title/artist/album/duration/position 清空，否则 UI 会先
+                // 退回到“蓝牙接收/手机蓝牙音频”占位并跳回起点，随后又恢复真实值，
+                // 表现为标题行闪烁和磁带量反复横跳。保留旧值，等新的属性响应覆盖。
                 s_metadata_needed = true;
                 s_status_needed = true;
                 s_notifications_needed |= 0x02U;
-                ++s_snapshot.metadata_revision;
             } else if (evt == ESP_AVRC_RN_PLAY_STATUS_CHANGE) {
                 s_snapshot.playing =
                     param->change_ntf.event_parameter.playback == ESP_AVRC_PLAYBACK_PLAYING;
@@ -737,7 +756,11 @@ void bt_audio_avrc_update()
         // Some phones don't advertise track-change notifications. Periodic
         // metadata fallback is low-rate and does not touch the PCM path.
         need_meta = true;
-        s_metadata_poll_due = now + pdMS_TO_TICKS(15000);
+        // Car-lyrics mode streams lines through AVRCP Title rather than a
+        // dedicated lyrics channel. Poll at 1Hz while playing; keep the
+        // original low rate while paused to avoid needless control traffic.
+        s_metadata_poll_due = now + (s_snapshot.playing
+            ? pdMS_TO_TICKS(1000) : pdMS_TO_TICKS(15000));
     }
     need_caps = connected && !s_capabilities_known &&
         (s_caps_retry_due == 0U ||

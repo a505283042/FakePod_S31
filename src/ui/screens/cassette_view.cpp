@@ -618,6 +618,23 @@ static void cassette_view_clear_lyrics()
 // Phone artwork uses its own CoverSurface generation/revision, never a TF/NAS index.
 static constexpr uint32_t kCassettePhoneGeneration = 0xFFFFFFFEU;
 
+// 手机封面在 RN_TRACK_CHANGE 后要重新下载；若对端不支持 BIP、下载卡住或始终
+// 不返回图片，deferred present 会永远等不到 Surface。这里给等待设上限，
+// 超时先显示缺省磁带标签，保证封面/磁带在设备端仍可正常切换。
+static constexpr int64_t kPhoneCoverWaitTimeoutUs = 2500000;
+static uint32_t g_phone_cover_pending_epoch = 0U;
+static int64_t g_phone_cover_pending_since_us = 0;
+
+static bool cassette_view_phone_cover_waited_too_long(uint32_t epoch)
+{
+    if (g_phone_cover_pending_epoch != epoch) {
+        g_phone_cover_pending_epoch = epoch;
+        g_phone_cover_pending_since_us = esp_timer_get_time();
+    }
+    return esp_timer_get_time() - g_phone_cover_pending_since_us >=
+        kPhoneCoverWaitTimeoutUs;
+}
+
 static uint32_t cassette_view_current_generation()
 {
     return bt_audio_avrc_is_sink_mode()
@@ -628,6 +645,10 @@ static uint32_t cassette_view_current_index()
 {
     if (!bt_audio_avrc_is_sink_mode())
         return static_cast<uint32_t>(player_state_get_index());
+    // 缺省标签是明确的终态：保持已绑定的身份，不能因为手机 snapshot 稍后
+    // 报告了新的 image_revision 就让“当前视觉是否 ready”永远不成立。
+    if (g_cover_generation == kCassettePhoneGeneration && g_cover_is_no_artwork_fallback)
+        return g_cover_track;
     BtPhoneCoverSnapshot snap = {};
     if (bt_phone_cover_get_snapshot(&snap) && snap.ready)
         return snap.image_revision;
@@ -682,11 +703,17 @@ static void cassette_view_update_track_text()
         g_text_generation = 0U;
         BtAudioAvrcSnapshot phone = {};
         (void)bt_audio_avrc_get_snapshot(&phone);
+        // 手机「车载歌词」把当前歌词行写入 AVRCP title，标题栏改显示歌手/专辑，
+        // 歌词行放到磁带页的 Mini Lyrics 位置。
         cassette_view_set_text_if_changed(g_title_label,
-            phone.title[0] != '\0' ? phone.title : "手机蓝牙音频");
+            phone.artist[0] != '\0' ? phone.artist : "蓝牙接收");
         cassette_view_set_text_if_changed(g_artist_label,
-            phone.artist[0] != '\0' ? phone.artist : "");
-        cassette_view_clear_lyrics();
+            phone.album[0] != '\0' ? phone.album : "手机蓝牙音频");
+        cassette_view_set_text_if_changed(g_current_lyric_label,
+            phone.title[0] != '\0' ? phone.title : "");
+        cassette_view_set_text_if_changed(g_next_lyric_label, "");
+        g_last_lyrics_revision = 0U;
+        g_last_lyrics_line = UINT32_MAX;
         return;
     }
     if (!cassette_view_current_track_valid()) {
@@ -1549,6 +1576,10 @@ static void cassette_view_update_tape_amount(const AudioStateSnapshot &audio)
         position_ms = phone.position_ms;
         same_track = phone.connected;
     }
+    if (bt_audio_avrc_is_sink_mode() && total_ms == 0U) {
+        // 手机尚未上报总时长：保持当前磁带量，不要先跳回起点再跳回来。
+        return;
+    }
     if (same_track && total_ms > 0U) {
         // C2 实机确认磁带量方向反了。C2.1 完全反转平移方向：
         // 0% 向左 31px；100% 向右 25px，两端按进度线性平移。
@@ -1570,6 +1601,7 @@ static void cassette_view_update_tape_amount(const AudioStateSnapshot &audio)
 
 static uint32_t cassette_view_progress_q16(const AudioStateSnapshot &audio)
 {
+    static uint32_t last_phone_progress_q16 = 0U;
     uint64_t total_ms = cassette_view_audio_total_ms(audio);
     bool same_track = cassette_view_audio_matches_current(audio);
     uint64_t position_ms = audio.position_ms;
@@ -1579,6 +1611,10 @@ static uint32_t cassette_view_progress_q16(const AudioStateSnapshot &audio)
         total_ms = phone.duration_ms;
         position_ms = phone.position_ms;
         same_track = phone.connected;
+        if (!same_track || total_ms == 0U) {
+            // 时长未知时沿用上一次相位，避免走带几何在起点和当前位置之间横跳。
+            return last_phone_progress_q16;
+        }
     }
     // 新曲音频快照尚未 ready / 尚未切到当前 track 时，按 0% 起始状态显示。
     // 不再使用 50% 中位兜底，避免切歌瞬间走带几何先回中间。
@@ -1586,8 +1622,10 @@ static uint32_t cassette_view_progress_q16(const AudioStateSnapshot &audio)
         !same_track || total_ms == 0U) return 0U;
 
     position_ms = position_ms < total_ms ? position_ms : total_ms;
-    return static_cast<uint32_t>(
+    const uint32_t progress_q16 = static_cast<uint32_t>(
         (position_ms * static_cast<uint64_t>(kPhaseOneFrameQ16)) / total_ms);
+    if (bt_audio_avrc_is_sink_mode()) last_phone_progress_q16 = progress_q16;
+    return progress_q16;
 }
 
 static uint32_t cassette_view_advance_phase_q16(
@@ -3038,7 +3076,19 @@ static bool cassette_view_start_shell_tint_job(
         g_shell_tint_work_rgb565 == nullptr || g_shell_tint_luma == nullptr) {
         return false;
     }
-    if (g_shell_tint_generation == generation && g_shell_tint_track == track) return true;
+    if (g_shell_tint_generation == generation && g_shell_tint_track == track) {
+        // 壳体配色已经是当前曲的最终状态（典型场景：从歌词/频谱页临时切回磁带页，
+        // 临时隐藏只释放封面 lease，不重置壳体配色）。此时不会再有 TintJob 完成
+        // 回调来提交 pending 封面，必须在这里补一次提交，否则封面一直停在隐藏
+        // 状态，现象就是“回到磁带页只剩壳体和配色，封面丢失”。
+        if (g_pending_cover_valid && g_pending_cover_generation == generation &&
+            g_pending_cover_track == track) {
+            if (cassette_view_commit_pending_cover(generation, track) && g_root != nullptr) {
+                lv_obj_invalidate(g_root);
+            }
+        }
+        return true;
+    }
     if (g_shell_tint_job.in_progress &&
         g_shell_tint_job.generation == generation && g_shell_tint_job.track == track) {
         return true;
@@ -3456,9 +3506,17 @@ static bool cassette_view_bind_phone_cover()
         if (!phone.unavailable && !disconnected) {
             // Pending download: the previous RGB565 Surface remains pinned.
             // No source changes, no default label, no shell recolor.
-            return g_cover_generation == generation &&
+            const bool previous_visual_ready = g_cover_generation == generation &&
                 (g_cover_lease.slot_index != 0xFFU ||
                  g_fallback_cover_lease.slot_index != 0xFFU);
+            if (!previous_visual_ready &&
+                cassette_view_phone_cover_waited_too_long(phone.track_epoch)) {
+                ESP_LOGW(TAG,
+                    "手机封面等待超时，先显示缺省磁带标签：epoch=%lu",
+                    static_cast<unsigned long>(phone.track_epoch));
+                return cassette_view_bind_no_artwork_label(generation, 0U);
+            }
+            return previous_visual_ready;
         }
         // The peer has no cover, all retries failed, or the audio session
         // ended. Only these terminal cases may display the default label.
@@ -3475,6 +3533,22 @@ static bool cassette_view_bind_phone_cover()
     if (!cover_surface_cache_acquire_phone(track, false, &next) ||
         next.normal_rgb565 == nullptr) {
         cover_surface_cache_release(&next);
+        // 切到其它页面再回来时，缓存的 RGB565 Surface 可能已被回收，但手机封面
+        // 本体仍在内存里。这里主动请求后台重新合成，否则会一直等一个不会再来
+        // 的事件，最终超时落到缺省磁带标签（表现为“回来封面丢了”）。
+        static uint32_t last_requested_revision = 0U;
+        static int64_t last_request_us = 0;
+        const int64_t now_us = esp_timer_get_time();
+        if (track != 0U && (track != last_requested_revision ||
+                            now_us - last_request_us >= 1000000)) {
+            last_requested_revision = track;
+            last_request_us = now_us;
+            (void)cover_surface_cache_request_phone(track);
+            ESP_LOGI(TAG, "手机封面Surface缺失，重新请求合成：revision=%lu",
+                static_cast<unsigned long>(track));
+            // 重新合成需要时间：重置等待计时，避免立刻按旧时间戳判定超时。
+            g_phone_cover_pending_epoch = 0U;
+        }
         CoverSurfaceSnapshot surface = {};
         if (cover_surface_cache_get_snapshot(&surface) &&
             surface.catalog_generation == generation &&
@@ -3484,6 +3558,14 @@ static bool cassette_view_bind_phone_cover()
             // The compressed download succeeded but final RGB565 processing
             // did not. This is a real terminal failure, unlike ready=false
             // while the download/worker is in progress.
+            return cassette_view_bind_no_artwork_label(generation, 0U);
+        }
+        // Surface 仍在后台合成/转换：等太久同样回落到缺省标签，
+        // 否则设备端从封面切到磁带会一直停在等待状态。
+        if (cassette_view_phone_cover_waited_too_long(phone.track_epoch)) {
+            ESP_LOGW(TAG,
+                "手机封面转换等待超时，先显示缺省磁带标签：epoch=%lu",
+                static_cast<unsigned long>(phone.track_epoch));
             return cassette_view_bind_no_artwork_label(generation, 0U);
         }
         return false;  // wait for the worker, keeping the old label visible

@@ -557,10 +557,11 @@ static void player_home_mode_icon_draw_cb(lv_event_t *event)
 
     lv_draw_line_dsc_t line = {};
     lv_draw_line_dsc_init(&line);
-    line.color = lv_color_hex(0xF5F7FA);
+    // 蓝牙接收时循环模式由手机决定，AVRCP 无法同步读取/设置，图标置灰不可点。
+    line.color = lv_color_hex(bt_audio_avrc_is_sink_mode() ? 0x5B6270 : 0xF5F7FA);
     // R.35.3：播放模式图标线宽与音量图标统一，避免顺序/循环/随机显得过细。
     line.width = 3;
-    line.opa = LV_OPA_COVER;
+    line.opa = bt_audio_avrc_is_sink_mode() ? LV_OPA_60 : LV_OPA_COVER;
     line.round_start = 1U;
     line.round_end = 1U;
 
@@ -3802,11 +3803,13 @@ static void player_home_refresh_track(const AudioStateSnapshot *audio_snapshot)
         BtAudioSinkSnapshot stream = {};
         (void)bt_audio_avrc_get_snapshot(&phone);
         (void)bt_audio_sink_get_snapshot(&stream);
+        // 手机开启「蓝牙歌词/车载歌词」后，AVRCP 的 title 承载当前歌词行而非歌名。
+        // 标题栏只显示歌手/专辑信息，歌词行交给歌词页、磁带页与频谱页显示。
         player_home_label_set_text_if_changed(g_title,
-            phone.title[0] ? phone.title : "手机蓝牙音频");
+            phone.artist[0] ? phone.artist : "蓝牙接收");
         player_home_label_set_text_if_changed(g_artist,
-            phone.artist[0] ? phone.artist :
-            (stream.connected ? "等待手机歌曲信息" : "等待手机连接"));
+            phone.album[0] ? phone.album :
+            (stream.connected ? "手机蓝牙音频" : "等待手机连接"));
         char detail[80] = {};
         if (!stream.connected) {
             snprintf(detail, sizeof(detail), "蓝牙接收 · 等待手机连接");
@@ -3905,7 +3908,12 @@ static void player_home_refresh_track(const AudioStateSnapshot *audio_snapshot)
 static void player_home_refresh_transport_controls(const AudioStateSnapshot *snapshot)
 {
     const PlayerLoopMode loop_mode = player_control_get_loop_mode();
-    if (!g_last_loop_mode_valid || g_last_loop_mode != loop_mode) {
+    // 蓝牙接收/退出接收会改变模式按钮的可用状态（置灰），需要跟着重绘。
+    static bool last_sink_mode = false;
+    const bool sink_mode = bt_audio_avrc_is_sink_mode();
+    const bool sink_changed = last_sink_mode != sink_mode;
+    last_sink_mode = sink_mode;
+    if (!g_last_loop_mode_valid || g_last_loop_mode != loop_mode || sink_changed) {
         g_last_loop_mode = loop_mode;
         g_last_loop_mode_valid = true;
         if (g_loop_button != nullptr) {
@@ -3953,15 +3961,22 @@ static void player_home_apply_audio_snapshot(const AudioStateSnapshot &snapshot)
         }
     }
 
-    player_home_progress_sync(snapshot);
-    if (phone_mode) {
-        // Phase 1: display remote AVRCP position but do not expose a seek
-        // gesture until AVRCP browse/seek support is negotiated and tested.
-        player_home_progress_set_enabled(false);
-        player_home_slider_set_value_if_changed(g_progress,
-            player_home_progress_value_from_ms(
-                phone.position_ms, phone.duration_ms));
-        player_home_update_time_labels(phone.position_ms, phone.duration_ms);
+    if (!phone_mode) {
+        player_home_progress_sync(snapshot);
+    } else {
+        // 手机模式没有本地播放快照：不能再跑一次本地 progress_sync，否则每个
+        // tick 都会把进度条先写 0 再写手机位置，10Hz 来回重绘，屏幕看起来一直在闪。
+        // 进度只按整秒刷新，足够跟随 AVRCP 的播放位置。
+        static uint32_t last_phone_second = UINT32_MAX;
+        const uint32_t phone_second = phone.position_ms / 1000U;
+        if (phone_second != last_phone_second) {
+            last_phone_second = phone_second;
+            player_home_progress_set_enabled(false);
+            player_home_slider_set_value_if_changed(g_progress,
+                player_home_progress_value_from_ms(
+                    phone.position_ms, phone.duration_ms));
+            player_home_update_time_labels(phone.position_ms, phone.duration_ms);
+        }
     }
     player_home_refresh_track(&snapshot);
     player_home_refresh_transport_controls(&snapshot);
@@ -4126,6 +4141,10 @@ static void player_home_play_cb(lv_event_t *event)
 static void player_home_loop_cb(lv_event_t *event)
 {
     if (lv_event_get_code(event) != LV_EVENT_CLICKED || player_home_click_suppressed()) {
+        return;
+    }
+    // 蓝牙接收：循环/随机由手机侧控制，AVRCP 无法读写，禁止在设备上切换。
+    if (bt_audio_avrc_is_sink_mode()) {
         return;
     }
     player_home_overlay_show();

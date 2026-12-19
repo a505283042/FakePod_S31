@@ -234,10 +234,19 @@ static void spectrum_refresh_header(uint32_t track_index)
         BtAudioAvrcSnapshot remote = {};
         (void)bt_audio_avrc_get_snapshot(&remote);
         if (g_last_phone_metadata_revision != remote.metadata_revision) {
-            lv_label_set_text(g_title,
-                remote.title[0] ? remote.title : "手机蓝牙音频");
-            lv_label_set_text(g_artist,
-                remote.artist[0] ? remote.artist : "等待歌曲信息");
+            // AVRCP title 承载「车载歌词」的当前行，标题栏只放歌手/专辑。
+            // 每句歌词都会刷新 metadata_revision，文字未变时不要重复写标签，
+            // 否则同内容重绘会让标题/歌手闪一下。
+            const char *title = remote.artist[0] ? remote.artist : "蓝牙接收";
+            const char *artist = remote.album[0] ? remote.album : "手机蓝牙音频";
+            const char *current_title = lv_label_get_text(g_title);
+            const char *current_artist = lv_label_get_text(g_artist);
+            if (current_title == nullptr || strcmp(current_title, title) != 0) {
+                lv_label_set_text(g_title, title);
+            }
+            if (current_artist == nullptr || strcmp(current_artist, artist) != 0) {
+                lv_label_set_text(g_artist, artist);
+            }
             g_last_phone_metadata_revision = remote.metadata_revision;
             g_last_track = UINT32_MAX;
         }
@@ -380,6 +389,31 @@ static void spectrum_update_current_lyric(
     const AudioStateSnapshot &audio,
     uint32_t track_index)
 {
+    // 蓝牙接收没有本地 Track/LRC：歌词行取手机 AVRCP title（车载歌词）。
+    if (bt_audio_avrc_is_sink_mode()) {
+        if (g_lyric == nullptr) return;
+        BtAudioAvrcSnapshot phone = {};
+        if (!bt_audio_avrc_get_snapshot(&phone) || phone.title[0] == '\0') {
+            const char *current = lv_label_get_text(g_lyric);
+            if (current != nullptr && current[0] != '\0') {
+                spectrum_clear_current_lyric(false);
+            }
+            return;
+        }
+        // 手机周期性重报 metadata 不代表歌词变了：按最终文本去重，避免无意义重绘。
+        char formatted[SPECTRUM_LYRIC_FORMATTED_BYTES] = {};
+        lyrics_text_format_balanced(
+            phone.title,
+            SPECTRUM_LYRIC_TEXT_MAX_W,
+            formatted,
+            sizeof(formatted));
+        const char *current = lv_label_get_text(g_lyric);
+        if (current == nullptr || strcmp(current, formatted) != 0) {
+            lv_label_set_text(g_lyric, formatted);
+        }
+        return;
+    }
+
     if (g_lyric == nullptr || !lyrics_service_is_ready() || track_index == UINT32_MAX) {
         spectrum_clear_current_lyric(false);
         return;

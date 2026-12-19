@@ -19,6 +19,8 @@ struct BtAudioAvrcSnapshot {
     uint32_t position_ms = 0U;
     uint32_t metadata_revision = 0U;
     uint32_t playback_revision = 0U;
+    // 手机「车载歌词」把当前歌词行写进 AVRCP Title，因此 title 直接承载歌词行，
+    // 不再单独维护滚动歌词缓冲。
     char title[128] = {};
     char artist[96] = {};
     char album[96] = {};
