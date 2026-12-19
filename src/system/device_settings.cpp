@@ -102,7 +102,8 @@ static bool usb_mode_valid(uint8_t raw)
 
 static bool audio_output_mode_valid(uint8_t raw)
 {
-    return raw <= static_cast<uint8_t>(DeviceAudioOutputMode::HighImpedanceHeadphones);
+    return raw == static_cast<uint8_t>(DeviceAudioOutputMode::NormalHeadphones) ||
+        raw == static_cast<uint8_t>(DeviceAudioOutputMode::HighImpedanceHeadphones);
 }
 
 static bool aux_key_mode_valid(uint8_t raw)
@@ -858,9 +859,9 @@ const char *device_settings_usb_mode_name(DeviceUsbMode mode)
 const char *device_settings_audio_output_mode_name(DeviceAudioOutputMode mode)
 {
     switch (mode) {
-        case DeviceAudioOutputMode::NormalHeadphones: return "普通耳机";
-        case DeviceAudioOutputMode::LineOut: return "线路输出";
-        case DeviceAudioOutputMode::HighImpedanceHeadphones: return "高阻耳机";
+        case DeviceAudioOutputMode::LineOut: // Legacy NVS value, never an active profile
+        case DeviceAudioOutputMode::NormalHeadphones: return "低增益";
+        case DeviceAudioOutputMode::HighImpedanceHeadphones: return "高增益";
         default: return "未知";
     }
 }
@@ -868,10 +869,10 @@ const char *device_settings_audio_output_mode_name(DeviceAudioOutputMode mode)
 const char *device_settings_audio_output_level_name(DeviceAudioOutputMode mode)
 {
     switch (mode) {
-        // 三档由 AudioTask 安全切换 CS43131 OUT_FS/HV_EN；高阻耳机保持 HV_EN=0 的完整负载范围。
-        case DeviceAudioOutputMode::NormalHeadphones: return "0.5 Vrms";
-        case DeviceAudioOutputMode::LineOut: return "2.0 Vrms";
-        case DeviceAudioOutputMode::HighImpedanceHeadphones: return "1.41 Vrms";
+        // Nominal differential full scale, not measured loaded output.
+        case DeviceAudioOutputMode::LineOut:
+        case DeviceAudioOutputMode::NormalHeadphones: return "1.0 Vrms";
+        case DeviceAudioOutputMode::HighImpedanceHeadphones: return "2.0 Vrms";
         default: return "--";
     }
 }

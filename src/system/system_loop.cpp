@@ -630,6 +630,7 @@ void system_loop_update()
     // MSC真正 active 时仍保留电源键轮询；归还/热刷新阶段 g_active 已清除，此时连电源短按
     // 的上一曲/音量动作也暂时冻结，避免 Player 在 Catalog generation swap 窗口并发读写。
     if (usb_storage_service_blocks_normal_runtime()) {
+        gpio0_service_suspend();
         if (usb_storage_service_is_active()) {
             power_service_update();
         }
@@ -660,7 +661,7 @@ void system_loop_update()
     // 不用 ISR，也不提前接管硬件最终断电。
     power_service_update();
 
-    // GPIO0(K1) 辅助按键：短按按设置执行音量-/上一曲；长按保持锁/解锁/AOD/熄屏菜单。
+    // GPIO60/61: 独立音量+/上一曲、音量-/下一曲；GPIO61长按保持原屏幕操作。
     // 完全轮询实现，无 ISR；与 GPIO48 独立。
     gpio0_service_update();
 

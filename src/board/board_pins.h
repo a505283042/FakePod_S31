@@ -28,7 +28,9 @@
 
 #define FAKEPOD_ADDR_CST820    0x15
 #define FAKEPOD_ADDR_QMI8658   0x6B
-#define FAKEPOD_ADDR_CS43131   0x30
+#define FAKEPOD_ADDR_CS43131_LEFT  0x30
+#define FAKEPOD_ADDR_CS43131_RIGHT 0x31
+#define FAKEPOD_ADDR_CS43131 FAKEPOD_ADDR_CS43131_LEFT // legacy address alias
 #define FAKEPOD_ADDR_AXP2101   0x34
 #define FAKEPOD_ADDR_PCF85063  0x51
 
@@ -69,8 +71,8 @@
 
 // ============================================================
 // CS43131 音频 DAC
-// DAC 使用板载 24.576MHz 晶振，MCLK 不占用主控 GPIO。
-// 控制接口在 I2C1（地址 0x30），音频数据走 I2S1。
+// 双DAC共用外部24.576MHz有源MCLK（LMK1C1102分配），不占主控GPIO。
+// 控制接口I2C1（左0x30/右0x31），共用I2S1及RESET。
 // ============================================================
 
 #define FAKEPOD_I2S_LRCK       51
@@ -101,6 +103,12 @@
 // ============================================================
 
 #define FAKEPOD_AUX_KEY        61
+#define FAKEPOD_AUX_UP_KEY     60 // K3 STRAP, active low
+
+// TS3USB3000 SEL: external 10k pull-down selects download while reset.
+#define FAKEPOD_USB_SELECT     1
+#define FAKEPOD_USB_DOWNLOAD_LEVEL 0
+#define FAKEPOD_USB_DATA_LEVEL     1
 
 // ============================================================
 // 电池采集：由 AXP2101 提供，不使用 GPIO ADC

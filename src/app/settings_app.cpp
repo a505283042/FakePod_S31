@@ -833,8 +833,7 @@ static AudioOutputMode audio_mode_from_setting(DeviceAudioOutputMode mode)
     switch (mode) {
         case DeviceAudioOutputMode::HighImpedanceHeadphones:
             return AudioOutputMode::HighImpedanceHeadphones;
-        case DeviceAudioOutputMode::LineOut:
-            return AudioOutputMode::LineOut;
+        case DeviceAudioOutputMode::LineOut: // legacy value -> low gain
         case DeviceAudioOutputMode::NormalHeadphones:
         default:
             return AudioOutputMode::NormalHeadphones;
@@ -845,7 +844,8 @@ static void sound_mode_click_cb(lv_event_t *event)
 {
     if (!click_is_valid(event) || g_audio_mode_switching) return;
     const uintptr_t raw = reinterpret_cast<uintptr_t>(lv_event_get_user_data(event));
-    if (raw > static_cast<uintptr_t>(DeviceAudioOutputMode::HighImpedanceHeadphones)) return;
+    if (raw != static_cast<uintptr_t>(DeviceAudioOutputMode::NormalHeadphones) &&
+        raw != static_cast<uintptr_t>(DeviceAudioOutputMode::HighImpedanceHeadphones)) return;
 
     const DeviceAudioOutputMode requested = static_cast<DeviceAudioOutputMode>(raw);
     DeviceSettingsSnapshot before = {};
@@ -881,7 +881,6 @@ static DeviceAudioOutputMode next_audio_output_mode(DeviceAudioOutputMode curren
         case DeviceAudioOutputMode::NormalHeadphones:
             return DeviceAudioOutputMode::HighImpedanceHeadphones;
         case DeviceAudioOutputMode::HighImpedanceHeadphones:
-            return DeviceAudioOutputMode::LineOut;
         case DeviceAudioOutputMode::LineOut:
         default:
             return DeviceAudioOutputMode::NormalHeadphones;
@@ -895,7 +894,7 @@ static void create_audio_output_control(const DeviceSettingsSnapshot &settings)
         detail_parent(),
         detail_row_y(0),
         kDetailRowHeight,
-        "输出模式",
+        "耳机增益",
         device_settings_audio_output_mode_name(settings.audio_output_mode),
         SettingsDetailIcon::AudioOutput,
         true,
@@ -1429,7 +1428,8 @@ fail:
 
 static void usb_tf_storage_enter_click_cb(lv_event_t *event)
 {
-    if (!click_is_valid(event) || g_page != SettingsPage::Connection || g_usb_transition_pending) return;
+    if (!click_is_valid(event) || g_page != SettingsPage::Connection || g_usb_transition_pending ||
+        usb_storage_service_is_download_mode()) return;
     if (!sdcard_is_mounted()) {
         ESP_LOGW(TAG, "TF卡未挂载，不能运行时切换USB MSC");
         return;
@@ -1878,21 +1878,33 @@ static void format_nas_catalog_value(char *buffer, size_t buffer_size)
     snprintf(buffer, buffer_size, "点击检查");
 }
 
+static void usb_download_toggle_click_cb(lv_event_t *event)
+{
+    if (!click_is_valid(event) || g_page != SettingsPage::Connection ||
+        g_usb_transition_pending || usb_storage_service_blocks_normal_runtime()) return;
+    const bool download = !usb_storage_service_is_download_mode();
+    const esp_err_t ret = usb_storage_service_set_download_mode(download);
+    if (ret != ESP_OK) {
+        ESP_LOGW(TAG, "USB下载/数据切换失败：%s", esp_err_to_name(ret));
+        if (g_detail_values[0] != nullptr) lv_label_set_text(g_detail_values[0], "切换失败");
+        return;
+    }
+    g_pending_page = SettingsPage::Connection;
+    lv_async_call(show_page_async, nullptr);
+}
+
 static void create_connection_page(const DeviceSettingsSnapshot &settings)
 {
-    // USB模式仅显示当前启动配置；真正的高风险TF owner切换只允许从下一行显式触发，
-    // 避免用户查看USB状态时误触发一次性MSC handoff。
-    add_detail_row(
-        0,
-        "USB模式",
-        device_settings_usb_mode_name(settings.usb_mode),
-        SettingsDetailIcon::Usb);
+    const bool download = usb_storage_service_is_download_mode();
     add_clickable_detail_row(
-        1,
-        "TF卡文件管理",
-        "进入",
-        SettingsDetailIcon::TfFiles,
-        usb_tf_storage_enter_click_cb);
+        0, "USB下载", download ? "开启" : "关闭",
+        SettingsDetailIcon::Usb, usb_download_toggle_click_cb);
+    if (download) {
+        add_detail_row(1, "TF卡文件管理", "请关闭下载", SettingsDetailIcon::TfFiles, false);
+    } else {
+        add_clickable_detail_row(1, "TF卡文件管理", "进入",
+            SettingsDetailIcon::TfFiles, usb_tf_storage_enter_click_cb);
+    }
     BleRemoteSnapshot ble = {};
     char ble_value[48] = {};
     if (settings.bluetooth_mode == DeviceBluetoothMode::Off) {
@@ -2697,6 +2709,12 @@ static void refresh_timer_cb(lv_timer_t *timer)
         if (g_detail_values[4] != nullptr) {
             format_nas_catalog_value(value, sizeof(value));
             lv_label_set_text(g_detail_values[4], value);
+        }
+    }
+    if (g_page == SettingsPage::System && g_detail_values[4] != nullptr) {
+        DeviceSettingsSnapshot settings = {};
+        if (device_settings_get_snapshot(&settings)) {
+            lv_label_set_text(g_detail_values[4], device_settings_aux_key_mode_name(settings.aux_key_mode));
         }
     }
     if (g_page == SettingsPage::About) {

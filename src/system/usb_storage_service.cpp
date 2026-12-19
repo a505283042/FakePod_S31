@@ -4,6 +4,7 @@
 #include <stdlib.h>
 
 #include "driver/sdmmc_host.h"
+#include "driver/gpio.h"
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -36,6 +37,9 @@ static TinyUsbProfile g_tinyusb_profile = TinyUsbProfile::None;
 static bool g_cdc_initialized = false;
 static bool g_console_redirected = false;
 static bool g_active = false;
+// The board pulls SEL low until firmware explicitly selects the data port.
+static bool g_selector_initialized = false;
+static bool g_download_mode = true;
 static volatile bool g_runtime_transitioning = false;
 static volatile bool g_host_seen = false;
 static volatile bool g_host_attached = false;
@@ -232,39 +236,50 @@ static esp_err_t ensure_tinyusb_cdc_console()
     return ESP_OK;
 }
 
+static esp_err_t set_selector(bool download)
+{
+    const gpio_num_t pin = static_cast<gpio_num_t>(FAKEPOD_USB_SELECT);
+    if (!g_selector_initialized) {
+        gpio_config_t cfg = {};
+        cfg.pin_bit_mask = 1ULL << FAKEPOD_USB_SELECT;
+        cfg.mode = GPIO_MODE_OUTPUT;
+        cfg.pull_down_en = GPIO_PULLDOWN_ENABLE;
+        const esp_err_t ret = gpio_config(&cfg);
+        if (ret != ESP_OK) return ret;
+        g_selector_initialized = true;
+    }
+    const esp_err_t ret = gpio_set_level(pin, download ? FAKEPOD_USB_DOWNLOAD_LEVEL : FAKEPOD_USB_DATA_LEVEL);
+    if (ret == ESP_OK) g_download_mode = download;
+    return ret;
+}
+
+static esp_err_t uninstall_tinyusb_profile()
+{
+    if (!g_tinyusb_installed) return ESP_OK;
+    if (g_console_redirected) {
+        const esp_err_t ret = tinyusb_console_deinit(TINYUSB_CDC_ACM_0);
+        if (ret != ESP_OK) return ret;
+        g_console_redirected = false;
+    }
+    if (g_cdc_initialized) {
+        const esp_err_t ret = tinyusb_cdcacm_deinit(TINYUSB_CDC_ACM_0);
+        if (ret != ESP_OK) return ret;
+        g_cdc_initialized = false;
+    }
+    const esp_err_t ret = tinyusb_driver_uninstall();
+    if (ret != ESP_OK) return ret;
+    g_tinyusb_installed = false;
+    g_tinyusb_profile = TinyUsbProfile::None;
+    return ESP_OK;
+}
+
 static esp_err_t reinstall_tinyusb_profile(TinyUsbProfile target_profile)
 {
     if (target_profile == TinyUsbProfile::None) return ESP_ERR_INVALID_ARG;
-
     if (g_tinyusb_installed) {
-        // console_deinit 必须先于 CDC/Device Stack；否则 stdout/stderr 仍指向即将销毁的 VFS。
-        if (g_console_redirected) {
-            const esp_err_t console_ret = tinyusb_console_deinit(TINYUSB_CDC_ACM_0);
-            if (console_ret != ESP_OK) {
-                ESP_LOGW(TAG, "TinyUSB CDC控制台解除重定向失败：%s；继续重枚举",
-                    esp_err_to_name(console_ret));
-            }
-            g_console_redirected = false;
-        }
-
-        if (g_cdc_initialized) {
-            const esp_err_t cdc_ret = tinyusb_cdcacm_deinit(TINYUSB_CDC_ACM_0);
-            if (cdc_ret != ESP_OK) {
-                ESP_LOGW(TAG, "TinyUSB CDC反初始化失败：%s；继续重枚举",
-                    esp_err_to_name(cdc_ret));
-            }
-            g_cdc_initialized = false;
-        }
-
-        const esp_err_t uninstall_ret = tinyusb_driver_uninstall();
-        if (uninstall_ret != ESP_OK) {
-            ESP_LOGE(TAG, "TinyUSB设备卸载失败：%s", esp_err_to_name(uninstall_ret));
-            return uninstall_ret;
-        }
-        g_tinyusb_installed = false;
-        g_tinyusb_profile = TinyUsbProfile::None;
-
-        // 给 Windows 一个明确的断开窗口，保证旧 configuration interfaces 被真正撤销。
+        const esp_err_t ret = uninstall_tinyusb_profile();
+        if (ret != ESP_OK) return ret;
+        // Give the host a clear disconnect window for descriptor changes.
         vTaskDelay(pdMS_TO_TICKS(120));
     }
 
@@ -319,9 +334,58 @@ static esp_err_t delete_storage_after_host_release()
 
 } // namespace
 
+bool usb_storage_service_is_download_mode()
+{
+    return g_download_mode;
+}
+
+esp_err_t usb_storage_service_set_download_mode(bool download)
+{
+    // Never disconnect the host while the TF card has been handed off,
+    // including the interval during which MSC is being prepared/returned.
+    if (g_active || g_runtime_transitioning || g_storage || g_card || g_host_initialized)
+        return ESP_ERR_INVALID_STATE;
+
+    if (download) {
+        const esp_err_t ret = uninstall_tinyusb_profile();
+        if (ret != ESP_OK) return ret;
+        return set_selector(true);
+    }
+
+    if (!g_selector_initialized) {
+        const esp_err_t ret = set_selector(true);
+        if (ret != ESP_OK) return ret;
+    }
+    if (!g_tinyusb_installed || g_tinyusb_profile != TinyUsbProfile::CdcOnly) {
+        const esp_err_t ret = reinstall_tinyusb_profile(TinyUsbProfile::CdcOnly);
+        if (ret != ESP_OK) {
+            (void)uninstall_tinyusb_profile();
+            (void)set_selector(true);
+            return ret;
+        }
+    } else {
+        const esp_err_t ret = ensure_tinyusb_cdc_console();
+        if (ret != ESP_OK) return ret;
+    }
+    const esp_err_t ret = set_selector(false);
+    if (ret != ESP_OK) (void)uninstall_tinyusb_profile();
+    return ret;
+}
+
+esp_err_t usb_storage_service_init_data_mode()
+{
+    return usb_storage_service_set_download_mode(false);
+}
+
 esp_err_t usb_storage_service_start()
 {
     if (g_active) return ESP_OK;
+    // Legacy boot-only MSC entry: normal runtime explicitly chooses the route.
+    if (!g_selector_initialized) {
+        const esp_err_t ret = usb_storage_service_init_data_mode();
+        if (ret != ESP_OK) return ret;
+    }
+    if (g_download_mode) return ESP_ERR_INVALID_STATE;
 
     g_host_seen = false;
     g_host_attached = false;
@@ -452,7 +516,7 @@ bool usb_storage_service_host_safe_to_return()
 
 bool usb_storage_service_begin_runtime_transition()
 {
-    if (g_active || g_runtime_transitioning) return false;
+    if (g_active || g_runtime_transitioning || g_download_mode) return false;
     g_runtime_transitioning = true;
     return true;
 }

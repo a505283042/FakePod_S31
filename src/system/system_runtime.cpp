@@ -147,8 +147,7 @@ static AudioOutputMode runtime_audio_output_mode(DeviceAudioOutputMode mode)
     switch (mode) {
         case DeviceAudioOutputMode::HighImpedanceHeadphones:
             return AudioOutputMode::HighImpedanceHeadphones;
-        case DeviceAudioOutputMode::LineOut:
-            return AudioOutputMode::LineOut;
+        case DeviceAudioOutputMode::LineOut: // legacy value -> low gain
         case DeviceAudioOutputMode::NormalHeadphones:
         default:
             return AudioOutputMode::NormalHeadphones;
@@ -304,7 +303,7 @@ void system_runtime_update()
 
             if (!audio_service_set_output_mode(
                     runtime_audio_output_mode(settings_snapshot.audio_output_mode), true)) {
-                ESP_LOGW(TAG, "恢复CS43131输出档失败：%s；继续使用普通耳机安全档",
+                ESP_LOGW(TAG, "恢复CS43131输出档失败：%s；继续使用低增益安全档",
                     device_settings_audio_output_mode_name(settings_snapshot.audio_output_mode));
             }
             if (!audio_service_set_nsf_gain_compensation_db(
@@ -343,7 +342,7 @@ void system_runtime_update()
 
     const esp_err_t auxkey_ret = gpio0_service_init();
     if (auxkey_ret != ESP_OK) {
-        ESP_LOGW(TAG, "GPIO0 辅助键（音量/切歌 + 锁/AOD/熄屏长按）不可用：%s", esp_err_to_name(auxkey_ret));
+        ESP_LOGW(TAG, "GPIO60/61 辅助键（音量/切歌 + GPIO61长按屏幕操作）不可用：%s", esp_err_to_name(auxkey_ret));
     }
 
     // R46.0.67：SpectrumFFT 继续按需创建；离开频谱页后进入2秒 Grace 复用窗口，

@@ -20,8 +20,8 @@ enum class DeviceBluetoothMode : uint8_t {
 
 enum class DeviceAudioOutputMode : uint8_t {
     NormalHeadphones = 0,
-    LineOut,
-    HighImpedanceHeadphones,
+    LineOut = 1, // reserved old NVS value; rejected, loads low gain
+    HighImpedanceHeadphones = 2,
 };
 
 enum class DeviceAuxKeyMode : uint8_t {

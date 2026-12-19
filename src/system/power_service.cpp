@@ -5,15 +5,14 @@
 
 #include "esp_log.h"
 #include "lvgl.h"
+#include "font/font_manager.h"
+#include "app/app_manager.h"
 
 #include "axp2101.h"
 #include "audio_service.h"
 #include "persistent_state.h"
-#include "player/player_control.h"
 #include "device_settings.h"
 #include "screen_lock_simple.h"
-#include "app/app_manager.h"
-#include "app/video_app.h"
 #include "usb_storage_service.h"
 
 static const char *TAG = "电源";
@@ -31,50 +30,43 @@ static bool g_ready = false;
 static TickType_t g_next_poll_tick = 0;
 static TickType_t g_armed_tick = 0;
 
-// 与 GPIO61 辅助键一致：实体电源键只负责投递媒体动作。
-// 真正的 Playlist/NAS transport 放到 6KB LVGL task 执行，避免上一曲路径继续压 SystemLoop 栈。
-static void power_previous_track_async(void *)
+// Physical power short press now switches the shared media-key mode.
+// Execute settings change and small feedback overlay in LVGL context.
+static void power_toggle_aux_mode_async(void *)
 {
-    const AppId foreground = app_manager_foreground();
-    if (foreground != AppId::Music && foreground != AppId::Ebook) {
-        ESP_LOGI(TAG, "电源键上一曲异步请求取消：前台=%s", app_manager_name(foreground));
+    if (usb_storage_service_blocks_normal_runtime()) return;
+    DeviceSettingsSnapshot settings = {};
+    if (!device_settings_get_snapshot(&settings)) return;
+    const DeviceAuxKeyMode next = settings.aux_key_mode == DeviceAuxKeyMode::Volume
+        ? DeviceAuxKeyMode::Track : DeviceAuxKeyMode::Volume;
+    const esp_err_t ret = device_settings_set_aux_key_mode(next);
+    if (ret != ESP_OK) {
+        ESP_LOGW(TAG, "辅助键模式切换失败: %s", esp_err_to_name(ret));
         return;
     }
-    if (!player_control_previous()) {
-        ESP_LOGW(TAG, "电源键上一曲异步执行失败");
-    }
+    const char *message = next == DeviceAuxKeyMode::Volume ? "音量模式" : "切歌模式";
+    ESP_LOGI(TAG, "电源键短按: %s", message);
+    // Do not force an AOD/off screen to light up for a mode change.
+    if (screen_lock_simple_get_power() != ScreenPowerNormal ||
+        app_manager_foreground() == AppId::Video) return;
+    lv_obj_t *label = lv_label_create(lv_screen_active());
+    if (label == nullptr) return;
+    lv_label_set_text(label, message);
+    lv_obj_set_style_text_font(label, font_manager_get_ui_font(), 0);
+    lv_obj_set_style_text_color(label, lv_color_hex(0xFFFFFF), 0);
+    lv_obj_set_style_bg_color(label, lv_color_hex(0x202733), 0);
+    lv_obj_set_style_bg_opa(label, LV_OPA_COVER, 0);
+    lv_obj_set_style_radius(label, 14, 0);
+    lv_obj_set_style_pad_all(label, 10, 0);
+    lv_obj_align(label, LV_ALIGN_TOP_MID, 0, 18);
+    lv_obj_remove_flag(label, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_delete_delayed(label, 1200);
 }
 
 static void power_handle_short_press()
 {
-    // USB MSC active 时 TF owner 属于电脑，短按媒体动作不能重新提交后台 Music 请求。
-    if (usb_storage_service_is_active()) {
-        ESP_LOGI(TAG, "电源键短按：USB MSC活动中，忽略媒体动作");
-        return;
-    }
-
-    // 短按功能由“辅助键模式”统一决定；长按关机保存逻辑完全不变。
-    DeviceSettingsSnapshot settings = {};
-    const bool track_mode = device_settings_get_snapshot(&settings) &&
-        settings.aux_key_mode == DeviceAuxKeyMode::Track;
-
-    if (track_mode) {
-        // 切歌仅在音乐或电子书前台时生效，避免在其它 APP 误切歌。
-        const AppId foreground = app_manager_foreground();
-        if (foreground == AppId::Music || foreground == AppId::Ebook) {
-            ESP_LOGI(TAG, "电源键短按 → 上一曲（投递LVGL任务）");
-            (void)lv_async_call(power_previous_track_async, nullptr);
-        } else if (foreground == AppId::Video && video_app_remote_control_active()) {
-            // 视频播放中复用同一“辅助键模式”：切歌档位切换上一个视频。
-            ESP_LOGI(TAG, "电源键短按 → 上一个视频");
-            (void)video_app_remote_submit(VideoRemoteCommand::Previous);
-        } else {
-            ESP_LOGI(TAG, "电源键短按 → 非音乐/电子书/视频播放前台，切歌不生效");
-        }
-    } else {
-        ESP_LOGI(TAG, "电源键短按 → 音量+1");
-        (void)player_control_volume_up(1U);
-    }
+    if (usb_storage_service_blocks_normal_runtime()) return;
+    (void)lv_async_call(power_toggle_aux_mode_async, nullptr);
 }
 
 static void power_handle_long_press()
