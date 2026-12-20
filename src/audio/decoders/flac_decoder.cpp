@@ -2697,7 +2697,11 @@ static esp_err_t flac_decode_next_output(FlacDecoder *decoder)
             continue;
         }
         if (codec_ret != ESP_AUDIO_ERR_OK) {
-            ESP_LOGE(TAG, "乐鑫 FLAC 解码失败：codec_ret=%d", static_cast<int>(codec_ret));
+            ESP_LOGE(TAG, "乐鑫 FLAC 解码失败：codec_ret=%d input=%lu consumed=%lu eos=%u first_pcm=%u max_frame=%lu",
+                static_cast<int>(codec_ret), static_cast<unsigned long>(raw.len),
+                static_cast<unsigned long>(raw.consumed), static_cast<unsigned>(raw.eos),
+                static_cast<unsigned>(decoder->preplay_decode_active),
+                static_cast<unsigned long>(decoder->max_frame_size));
             return flac_audio_error_to_esp(codec_ret);
         }
         if (raw.consumed > raw.len) {
@@ -3025,14 +3029,61 @@ esp_err_t flac_decoder_open(FlacDecoder *decoder, AudioSource *source, AudioDeco
         return ret;
     }
 
-    // 普通起播仍把完整原始 FLAC（含全部 metadata）交给乐鑫 parser，行为与既有稳定路径一致。
-    return flac_decoder_prepare_runtime(
-        decoder,
-        workspace,
-        descriptor.flac_offset_bytes,
-        nullptr,
-        0,
-        0);
+    // Do not retry unsupported hardware formats as parser errors.
+    ret = flac_validate_sink_format(decoder);
+    if (ret != ESP_OK) {
+        flac_decoder_close(decoder);
+        return ret;
+    }
+
+    // The descriptor already parsed and bounds-checked all original metadata.
+    // The vendor parser has a finite header/frame search budget (a device log
+    // reported 512000 bytes). Start with the same minimal STREAMINFO header
+    // used by NAS and SEEK when metadata is large; keep the proven original
+    // path for ordinary files. 256KiB is a conservative policy margin,
+    // not a claimed vendor limit.
+    static constexpr uint64_t kLargeLocalHeaderBytes = 256ULL * 1024ULL;
+    const uint64_t header_bytes = descriptor.audio_data_offset_bytes - descriptor.flac_offset_bytes;
+    const bool large_header = header_bytes >= kLargeLocalHeaderBytes;
+    ESP_LOGI(TAG, "FLAC_LOCAL_OPEN: rate=%lu bits=%u ch=%u block=%u frame=%lu~%lu header=%llu audio_offset=%llu mode=%s",
+        static_cast<unsigned long>(descriptor.sample_rate_hz),
+        static_cast<unsigned>(descriptor.bits_per_sample),
+        static_cast<unsigned>(descriptor.channels),
+        static_cast<unsigned>(descriptor.max_block_size),
+        static_cast<unsigned long>(descriptor.min_frame_size),
+        static_cast<unsigned long>(descriptor.max_frame_size),
+        static_cast<unsigned long long>(header_bytes),
+        static_cast<unsigned long long>(descriptor.audio_data_offset_bytes),
+        large_header ? "synthetic" : "original");
+
+    if (!large_header) {
+        ret = flac_decoder_prepare_runtime(
+            decoder, workspace, descriptor.flac_offset_bytes, nullptr, 0, 0);
+        if (ret == ESP_OK) return ESP_OK;
+        // One bounded retry on the observed unsupported/parser error only,
+        // and only if removing extra metadata changes what the parser sees.
+        // Memory, source I/O and timeout errors must remain visible.
+        if (ret != ESP_ERR_NOT_SUPPORTED || header_bytes <= FLAC_SYNTHETIC_HEADER_BYTES) {
+            return ret;
+        }
+
+        ESP_LOGW(TAG, "FLAC_LOCAL_OPEN: original parser unsupported; retry minimal header");
+        flac_decoder_close(decoder);
+        if (!audio_source_is_open(source)) return ESP_ERR_INVALID_STATE;
+        // PcmDecoder owns source; closing the codec has stopped the prefetch
+        // task but not closed the underlying file. Restore the exact parsed
+        // descriptor, including original file offset and seektable.
+        decoder->source = source;
+        flac_apply_stream_descriptor(decoder, descriptor);
+    }
+
+    uint8_t synthetic_header[FLAC_SYNTHETIC_HEADER_BYTES] = {};
+    flac_build_synthetic_header(descriptor, synthetic_header);
+    ret = flac_decoder_prepare_runtime(
+        decoder, workspace, descriptor.audio_data_offset_bytes,
+        synthetic_header, sizeof(synthetic_header), 0);
+    ESP_LOGI(TAG, "FLAC_LOCAL_OPEN: synthetic result=%s", esp_err_to_name(ret));
+    return ret;
 }
 
 esp_err_t flac_decoder_open_streaming(

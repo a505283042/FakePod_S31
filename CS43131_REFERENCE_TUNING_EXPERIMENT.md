@@ -58,3 +58,9 @@ g++ -std=c++11 -Wall -Wextra -Werror -fsanitize=undefined tools/diagnostics/test
 - 实机使用原《渡口》96kHz/24bit，检查冷启动、连续切曲、Wi-Fi/BLE 开关，以及实际 DMA 档位和是否爆音。降档只是内存容错，48/53ms 缓冲不保证任何负载下都无 underrun。
 
 主机模拟 I2S 驱动验证：26/20/18 顺序、创建/初始化 OOM、非内存错误、清理失败、重复启动/停止、其他采样率及专用档通过。真实 ESP-IDF 6.1/S31 编译及实机压力测试仍待完成。
+
+## 本地 FLAC 首块解析兼容
+
+设备日志出现 `ESP_ES_PARSER: Search overlimited 512000` / `codec_ret=-7` 时，故障发生在 I2S 启动之前。原本地起播把完整元数据交给乐鑫 Simple Decoder；现在头部跨度 >=256KiB 时直接复用 NAS/SEEK 的 42 字节 STREAMINFO 合成头，并从真实音频偏移读原始 FLAC 帧。普通小头仍保留原路径；只在首块返回 ESP_ERR_NOT_SUPPORTED 且存在附加元数据时有界重试一次。256KiB 是实验性保守门槛，不代表已证实的厂商硬限制。保留原文件、封面、索引、SEEKTABLE；不修改音频数据或 DMA/DAC/PCM 参数。
+
+日志 `FLAC_LOCAL_OPEN` 显示规格、最大帧、头跨度、音频偏移、原始/合成头及结果。主机模拟测试已覆盖头跨度门槛、精确合成头、原始偏移与 seektable、失败重试、内存/超时错误不重试；仍需实机验证。问题歌曲本身尚未取得，不能断言元数据一定是根因。
