@@ -78,6 +78,7 @@ esp_err_t tinyusb_driver_uninstall();
 enum tusb_speed_t { TUSB_SPEED_FULL, TUSB_SPEED_HIGH, TUSB_SPEED_LOW, TUSB_SPEED_INVALID };
 tusb_speed_t tud_speed_get();
 bool tud_disconnect();
+bool tud_mounted();
 enum { TINYUSB_MSC_EVENT_MOUNT_START, TINYUSB_MSC_EVENT_MOUNT_COMPLETE,
        TINYUSB_MSC_EVENT_MOUNT_FAILED, TINYUSB_MSC_EVENT_FORMAT_REQUIRED };
 enum { TINYUSB_MSC_STORAGE_MOUNT_USB, TINYUSB_MSC_STORAGE_MOUNT_APP };
@@ -98,13 +99,23 @@ harness = r'''
 #include "usb_storage_service.h"
 #include <cassert>
 #include <string>
-static bool driver=false, raw=false, lun=false, pullup=false;
+static bool driver=false, raw=false, lun=false, pullup=false, configured=false;
 static bool fail_install=false, fail_callback=false, fail_delete=false, fail_uninstall=false;
+static bool fail_disconnect=false, reconnect_during_close=false;
 static bool no_host=false, early_eject=false;
 static tusb_speed_t negotiated_speed=TUSB_SPEED_HIGH;
 static unsigned ticks=1, detach_tick=0;
 static device_cb_t device_cb=nullptr;
 static storage_cb_t storage_cb=nullptr;
+static void emit_device(int id) {
+    configured=id==TINYUSB_EVENT_ATTACHED;
+    tinyusb_event_t event{id};
+    device_cb(&event,nullptr);
+}
+static void emit_owner(int id, int owner) {
+    tinyusb_msc_event_t event{id,owner};
+    storage_cb(reinterpret_cast<void *>(1),&event,nullptr);
+}
 TickType_t xTaskGetTickCount() { return ticks; }
 void vTaskDelay(TickType_t n) { ticks+=n; }
 esp_err_t init_host() { assert(!driver && !raw); raw=true; return ESP_OK; }
@@ -131,11 +142,9 @@ esp_err_t tinyusb_driver_install(tinyusb_config_t *cfg) {
     driver=true; pullup=true; device_cb=cfg->cb;
     assert(usb_storage_service_is_active());
     if(!no_host) {
-        tinyusb_event_t event{TINYUSB_EVENT_ATTACHED};
-        device_cb(&event,nullptr);
+        emit_device(TINYUSB_EVENT_ATTACHED);
         if(early_eject) {
-            tinyusb_msc_event_t returned{TINYUSB_MSC_EVENT_MOUNT_COMPLETE,TINYUSB_MSC_STORAGE_MOUNT_APP};
-            storage_cb(reinterpret_cast<void *>(1),&returned,nullptr);
+            emit_owner(TINYUSB_MSC_EVENT_MOUNT_COMPLETE,TINYUSB_MSC_STORAGE_MOUNT_APP);
         }
     }
     return ESP_OK;
@@ -146,8 +155,16 @@ esp_err_t tinyusb_driver_uninstall() {
     driver=false; return ESP_OK;
 }
 tusb_speed_t tud_speed_get() { assert(driver && pullup); return negotiated_speed; }
+bool tud_mounted() { return configured; }
 bool tud_disconnect() {
     assert(driver);
+    if(fail_disconnect) return false;
+    if(reconnect_during_close) {
+        reconnect_during_close=false;
+        emit_device(TINYUSB_EVENT_ATTACHED);
+        emit_device(TINYUSB_EVENT_DETACHED);
+    }
+    configured=false;
     pullup=false; detach_tick=ticks; return true;
 }
 static void normal() {
@@ -170,23 +187,21 @@ static void start() {
     assert(usb_storage_service_last_speed_mbps()==expected);
 }
 static void eject() {
-    tinyusb_event_t event{TINYUSB_EVENT_ATTACHED};
-    device_cb(&event,nullptr);
+    emit_device(TINYUSB_EVENT_ATTACHED);
     const unsigned expected=negotiated_speed==TUSB_SPEED_HIGH ? 480U :
         negotiated_speed==TUSB_SPEED_FULL ? 12U : 0U;
     assert(usb_storage_service_connected_speed_mbps()==expected);
     assert(usb_storage_service_last_speed_mbps()==expected);
-    event.id=TINYUSB_EVENT_DETACHED;
-    device_cb(&event,nullptr);
+    emit_device(TINYUSB_EVENT_DETACHED);
     assert(usb_storage_service_connected_speed_mbps()==0U);
     assert(usb_storage_service_last_speed_mbps()==expected);
     assert(!usb_storage_service_auto_return_requested());
     assert(!usb_storage_service_begin_runtime_return(false));
-    tinyusb_msc_event_t returned{TINYUSB_MSC_EVENT_MOUNT_COMPLETE,TINYUSB_MSC_STORAGE_MOUNT_APP};
-    storage_cb(reinterpret_cast<void *>(1),&returned,nullptr);
-    assert(usb_storage_service_auto_return_requested());
+    emit_owner(TINYUSB_MSC_EVENT_MOUNT_COMPLETE,TINYUSB_MSC_STORAGE_MOUNT_APP);
+    assert(!usb_storage_service_auto_return_requested());
     assert(!usb_storage_service_begin_runtime_return(false));
     vTaskDelay(250);
+    assert(usb_storage_service_auto_return_requested());
     assert(usb_storage_service_begin_runtime_return(false));
 }
 int main(int argc,char **argv) {
@@ -206,11 +221,9 @@ int main(int argc,char **argv) {
         }
     } else if(test=="renegotiate") {
         start();
-        tinyusb_event_t event{TINYUSB_EVENT_ATTACHED};
-        device_cb(&event,nullptr);
+        emit_device(TINYUSB_EVENT_ATTACHED);
         assert(usb_storage_service_connected_speed_mbps()==480U);
-        event.id=TINYUSB_EVENT_DETACHED;
-        device_cb(&event,nullptr);
+        emit_device(TINYUSB_EVENT_DETACHED);
         assert(usb_storage_service_connected_speed_mbps()==0U);
         assert(usb_storage_service_last_speed_mbps()==480U);
         negotiated_speed=TUSB_SPEED_FULL;
@@ -221,9 +234,10 @@ int main(int argc,char **argv) {
     } else if(test=="early_eject") {
         early_eject=true;
         start();
-        assert(usb_storage_service_auto_return_requested());
+        assert(!usb_storage_service_auto_return_requested());
         assert(!usb_storage_service_begin_runtime_return(false));
         vTaskDelay(250);
+        assert(usb_storage_service_auto_return_requested());
         assert(usb_storage_service_begin_runtime_return(false));
         assert(usb_storage_service_stop()==ESP_OK);
         usb_storage_service_finish_runtime_return(true); normal();
@@ -236,6 +250,148 @@ int main(int argc,char **argv) {
         assert(usb_storage_service_begin_runtime_return(false));
         assert(usb_storage_service_stop()==ESP_OK);
         assert(usb_storage_service_last_speed_mbps()==0U);
+        usb_storage_service_finish_runtime_return(true); normal();
+    } else if(test=="detached_only") {
+        start();
+        emit_device(TINYUSB_EVENT_DETACHED);
+        vTaskDelay(2999);
+        assert(!usb_storage_service_auto_return_requested());
+        assert(!usb_storage_service_begin_runtime_return(false));
+        // A duplicate notification must not reset the debounce.
+        emit_device(TINYUSB_EVENT_DETACHED);
+        vTaskDelay(1);
+        assert(usb_storage_service_auto_return_requested());
+        assert(usb_storage_service_begin_runtime_return(false));
+        assert(usb_storage_service_stop()==ESP_OK);
+        usb_storage_service_finish_runtime_return(true); normal();
+    } else if(test=="initial_detach") {
+        no_host=true;
+        start();
+        emit_device(TINYUSB_EVENT_DETACHED);
+        vTaskDelay(4000);
+        assert(!usb_storage_service_auto_return_requested());
+        assert(usb_storage_service_begin_runtime_return(true));
+        assert(usb_storage_service_stop()==ESP_OK);
+        usb_storage_service_finish_runtime_return(true); normal();
+    } else if(test=="detach_reconnect") {
+        start();
+        emit_device(TINYUSB_EVENT_DETACHED);
+        vTaskDelay(1500);
+        emit_device(TINYUSB_EVENT_ATTACHED);
+        vTaskDelay(3000);
+        assert(!usb_storage_service_auto_return_requested());
+        assert(!usb_storage_service_begin_runtime_return(false));
+        emit_device(TINYUSB_EVENT_DETACHED);
+        vTaskDelay(3000);
+        assert(usb_storage_service_auto_return_requested());
+        assert(usb_storage_service_begin_runtime_return(false));
+        // A reconnect after the UI queued the worker also cancels the stop.
+        emit_device(TINYUSB_EVENT_ATTACHED);
+        assert(usb_storage_service_stop()!=ESP_OK && raw && lun && pullup);
+        usb_storage_service_cancel_runtime_return();
+        vTaskDelay(1000);
+        assert(!usb_storage_service_auto_return_requested());
+        eject(); assert(usb_storage_service_stop()==ESP_OK);
+        usb_storage_service_finish_runtime_return(true); normal();
+    } else if(test=="stale_detach") {
+        start();
+        emit_device(TINYUSB_EVENT_DETACHED);
+        // TinyUSB reports configuration recovered before delivering ATTACHED.
+        configured=true;
+        vTaskDelay(100);
+        assert(!usb_storage_service_auto_return_requested());
+        assert(!usb_storage_service_begin_runtime_return(false));
+        configured=false; // no fresh release event: stale one must stay revoked
+        vTaskDelay(3000);
+        assert(!usb_storage_service_auto_return_requested());
+        assert(!usb_storage_service_begin_runtime_return(false));
+        emit_device(TINYUSB_EVENT_ATTACHED);
+        eject(); assert(usb_storage_service_stop()==ESP_OK);
+        usb_storage_service_finish_runtime_return(true); normal();
+    } else if(test=="owner_reclaim") {
+        start();
+        emit_owner(TINYUSB_MSC_EVENT_MOUNT_COMPLETE,TINYUSB_MSC_STORAGE_MOUNT_APP);
+        vTaskDelay(250);
+        assert(usb_storage_service_auto_return_requested());
+        assert(usb_storage_service_begin_runtime_return(false));
+        emit_owner(TINYUSB_MSC_EVENT_MOUNT_START,TINYUSB_MSC_STORAGE_MOUNT_USB);
+        assert(usb_storage_service_stop()!=ESP_OK && raw && lun && pullup);
+        usb_storage_service_cancel_runtime_return();
+        emit_owner(TINYUSB_MSC_EVENT_MOUNT_COMPLETE,TINYUSB_MSC_STORAGE_MOUNT_USB);
+        vTaskDelay(4000);
+        assert(!usb_storage_service_auto_return_requested());
+        eject(); assert(usb_storage_service_stop()==ESP_OK);
+        usb_storage_service_finish_runtime_return(true); normal();
+    } else if(test=="task_create_retry") {
+        start();
+        emit_owner(TINYUSB_MSC_EVENT_MOUNT_COMPLETE,TINYUSB_MSC_STORAGE_MOUNT_APP);
+        vTaskDelay(250);
+        assert(usb_storage_service_auto_return_requested());
+        assert(usb_storage_service_begin_runtime_return(false));
+        // settings_app cancels the transition when xTaskCreate() fails.
+        usb_storage_service_cancel_runtime_return();
+        assert(!usb_storage_service_auto_return_requested() && raw && lun && pullup);
+        vTaskDelay(999);
+        assert(!usb_storage_service_auto_return_requested());
+        vTaskDelay(1);
+        assert(usb_storage_service_auto_return_requested());
+        assert(usb_storage_service_begin_runtime_return(false));
+        assert(usb_storage_service_stop()==ESP_OK);
+        usb_storage_service_finish_runtime_return(true); normal();
+    } else if(test=="automatic_delete_retry") {
+        start();
+        emit_device(TINYUSB_EVENT_DETACHED);
+        vTaskDelay(3000);
+        assert(usb_storage_service_begin_runtime_return(false));
+        fail_delete=true;
+        assert(usb_storage_service_stop()!=ESP_OK && raw && lun && driver && !pullup);
+        usb_storage_service_cancel_runtime_return();
+        assert(!usb_storage_service_auto_return_requested());
+        fail_delete=false;
+        vTaskDelay(1000);
+        assert(usb_storage_service_auto_return_requested());
+        assert(usb_storage_service_begin_runtime_return(false));
+        assert(usb_storage_service_stop()==ESP_OK);
+        usb_storage_service_finish_runtime_return(true); normal();
+    } else if(test=="disconnect_failure") {
+        start();
+        emit_device(TINYUSB_EVENT_DETACHED);
+        vTaskDelay(3000);
+        assert(usb_storage_service_begin_runtime_return(false));
+        fail_disconnect=true;
+        assert(usb_storage_service_stop()!=ESP_OK && raw && lun && driver && pullup);
+        usb_storage_service_cancel_runtime_return();
+        fail_disconnect=false;
+        vTaskDelay(1000);
+        assert(usb_storage_service_auto_return_requested());
+        assert(usb_storage_service_begin_runtime_return(false));
+        assert(usb_storage_service_stop()==ESP_OK);
+        usb_storage_service_finish_runtime_return(true); normal();
+    } else if(test=="reconnect_during_close") {
+        start();
+        emit_device(TINYUSB_EVENT_DETACHED);
+        vTaskDelay(3000);
+        assert(usb_storage_service_begin_runtime_return(false));
+        reconnect_during_close=true;
+        assert(usb_storage_service_stop()!=ESP_OK && raw && lun && driver);
+        usb_storage_service_cancel_runtime_return();
+        vTaskDelay(2999);
+        assert(!usb_storage_service_auto_return_requested());
+        vTaskDelay(1);
+        assert(usb_storage_service_auto_return_requested());
+        assert(usb_storage_service_begin_runtime_return(false));
+        assert(usb_storage_service_stop()==ESP_OK);
+        usb_storage_service_finish_runtime_return(true); normal();
+    } else if(test=="tick_wrap") {
+        start();
+        ticks=UINT32_MAX-100;
+        emit_device(TINYUSB_EVENT_DETACHED);
+        vTaskDelay(2999);
+        assert(!usb_storage_service_auto_return_requested());
+        vTaskDelay(1);
+        assert(usb_storage_service_auto_return_requested());
+        assert(usb_storage_service_begin_runtime_return(false));
+        assert(usb_storage_service_stop()==ESP_OK);
         usb_storage_service_finish_runtime_return(true); normal();
     } else if(test=="boot_service") {
         assert(usb_storage_service_start()==ESP_OK);
@@ -292,7 +448,10 @@ with tempfile.TemporaryDirectory() as td:
                     str(source), str(root / "src/system/usb_storage_service.cpp"), "-o", str(target)],
                    check=True)
     for case in ("repeat", "renegotiate", "no_host", "boot_service", "delete_busy", "uninstall_failure",
-                 "install_failure", "callback_failure", "early_eject", "rollback_busy"):
+                 "install_failure", "callback_failure", "early_eject", "rollback_busy",
+                 "detached_only", "initial_detach", "detach_reconnect", "stale_detach",
+                 "owner_reclaim", "task_create_retry", "automatic_delete_retry",
+                 "disconnect_failure", "reconnect_during_close", "tick_wrap"):
         subprocess.run([str(target), case], check=True)
         print(f"PASS: USB {case}")
     # Reject stale/generated CDC, other class, FS-only, or wrong target configs.

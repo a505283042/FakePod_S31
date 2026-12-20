@@ -4,7 +4,9 @@
 
 以 460×460 AMOLED 圆角屏为核心，全部操作围绕触摸、两个实体键、体感手势完成。
 
-固件版本单一入口见 [src/system/app_build_info.h](src/system/app_build_info.h)，当前为 **R149.5**。
+固件版本单一入口见 [src/system/app_build_info.h](src/system/app_build_info.h)，当前为 **R149.6**。
+
+**R149.6 USB 自动归还：** 优先使用 MSC owner=APP (250 ms)，兼容已完成枚举的 Host 持续断开且未重新配置 (3 s)，重连取消；自动归还失败后保留释放证据并限频重试。先停止 USB 输入、确认延迟写入完成、删除 LUN，再重新挂载 TF；电脑必须先安全弹出 U 盘。
 
 ---
 

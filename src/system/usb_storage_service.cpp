@@ -40,17 +40,64 @@ static sdmmc_host_t g_host = {};
 static bool g_host_initialized = false;
 static tinyusb_msc_storage_handle_t g_storage = nullptr;
 static bool g_tinyusb_installed = false;
-static bool g_active = false;
+static std::atomic<bool> g_active{false};
 static constexpr uint32_t kUsbDisconnectMs = 120U;
-static volatile bool g_runtime_transitioning = false;
-static volatile bool g_host_seen = false;
-static volatile bool g_host_attached = false;
+static constexpr uint32_t kOwnerAppSettleMs = 250U;
+static constexpr uint32_t kHostDetachSettleMs = 3000U;
+static constexpr uint32_t kAutoRetryMs = 1000U;
+// USB callbacks, LVGL polling and the return worker run in different tasks.
+static std::atomic<bool> g_runtime_transitioning{false};
+static std::atomic<bool> g_host_seen{false}; // only a completed USB enumeration
+static std::atomic<bool> g_host_attached{false};
 // Keep the last real enumeration speed for diagnostics after OTG stops.
 static std::atomic<uint32_t> g_last_link_speed_mbps{0U};
-static volatile bool g_host_ejected = false;
-static volatile bool g_auto_return_requested = false;
-static TickType_t g_service_start_tick = 0;
-static TickType_t g_host_release_tick = 0;
+enum class HostRelease : uint8_t { None, OwnerApp, Detached };
+enum class ReturnPermission : uint8_t { None, User, HostRelease, NeverConnected };
+static std::atomic<HostRelease> g_host_release{HostRelease::None};
+static std::atomic<TickType_t> g_host_release_tick{0};
+static std::atomic<TickType_t> g_service_start_tick{0};
+static std::atomic<ReturnPermission> g_return_permission{ReturnPermission::None};
+static std::atomic<bool> g_return_retry_pending{false};
+static std::atomic<TickType_t> g_return_retry_tick{0};
+
+static void clear_host_release()
+{
+    g_host_release = HostRelease::None;
+    g_return_retry_pending = false;
+}
+
+static void record_host_release(HostRelease reason)
+{
+    g_host_release_tick = xTaskGetTickCount();
+    g_host_release = reason;
+}
+
+static HostRelease ready_host_release()
+{
+    const HostRelease reason = g_host_release.load();
+    if (reason == HostRelease::None || g_host_attached) return HostRelease::None;
+    // DETACHED can also be caused by a reset/unconfigure. Check on each poll,
+    // even during the debounce. A newly configured interface invalidates this
+    // evidence before an ATTACHED callback arrives.
+    if (reason == HostRelease::Detached && (!g_host_seen || tud_mounted())) {
+        HostRelease expected = HostRelease::Detached;
+        (void)g_host_release.compare_exchange_strong(expected, HostRelease::None);
+        return HostRelease::None;
+    }
+    const TickType_t since = g_host_release_tick.load();
+    const uint32_t settle_ms = reason == HostRelease::OwnerApp ?
+        kOwnerAppSettleMs : kHostDetachSettleMs;
+    if (xTaskGetTickCount() - since < pdMS_TO_TICKS(settle_ms)) return HostRelease::None;
+    // Re-check the evidence in case the callback raced with our snapshot.
+    return g_host_release.load() == reason && g_host_release_tick.load() == since &&
+        !g_host_attached ? reason : HostRelease::None;
+}
+
+static bool never_connected_ready()
+{
+    return !g_host_seen && !tud_mounted() &&
+        xTaskGetTickCount() - g_service_start_tick.load() >= pdMS_TO_TICKS(1500);
+}
 
 static void raw_sd_cleanup()
 {
@@ -131,18 +178,20 @@ static void tinyusb_device_event_cb(tinyusb_event_t *event, void *)
             g_last_link_speed_mbps.store(mbps, std::memory_order_relaxed);
             g_host_seen = true;
             g_host_attached = true;
-            g_host_ejected = false;
-            g_host_release_tick = 0;
+            clear_host_release();
             ESP_LOGI(TAG, "USB Host已连接并完成配置：link=%lu Mbps",
                 static_cast<unsigned long>(mbps));
             break;
         }
         case TINYUSB_EVENT_DETACHED:
-            g_host_seen = true;
             g_host_attached = false;
-            g_host_ejected = true;
-            g_host_release_tick = xTaskGetTickCount();
-            ESP_LOGI(TAG, "USB Host已断开：TF卡可安全归还FakePod");
+            // Preserve a stronger owner=APP event and do not extend the
+            // debounce on duplicate DETACHED events. Ignore pre-enumeration noise.
+            if (g_active && g_host_seen && g_host_release == HostRelease::None) {
+                record_host_release(HostRelease::Detached);
+                ESP_LOGI(TAG, "USB Host断开：等待%lu ms稳定且无重连后尝试归还TF",
+                    static_cast<unsigned long>(kHostDetachSettleMs));
+            }
             break;
         default:
             break;
@@ -159,20 +208,24 @@ static void storage_event_cb(
     switch (event->id) {
         case TINYUSB_MSC_EVENT_MOUNT_START:
             ESP_LOGI(TAG, "MSC挂载切换开始");
+            // Reclaiming the LUN for USB cancels an earlier release, including
+            // one received while the interface stayed enumerated.
+            if (event->mount_point == TINYUSB_MSC_STORAGE_MOUNT_USB) {
+                clear_host_release();
+            }
             break;
         case TINYUSB_MSC_EVENT_MOUNT_COMPLETE:
             ESP_LOGI(TAG, "MSC挂载完成：owner=%s",
                 event->mount_point == TINYUSB_MSC_STORAGE_MOUNT_USB ? "USB" : "APP");
-            // 实机已确认 Windows “安全弹出”最终会把 MSC storage 切回 APP owner。
-            // V3.5 以这条 storage-owner 事件作为唯一自动归还触发。
             if (event->mount_point == TINYUSB_MSC_STORAGE_MOUNT_APP) {
-                g_host_seen = true;
                 g_host_attached = false;
-                g_host_ejected = true;
-                g_host_release_tick = xTaskGetTickCount();
-                // 实机 Windows 安全弹出已确认会走到 owner=APP。只用这个 storage-owner
-                // 事件触发自动归还；不要用早期 USB DETACHED，后者在首次枚举时也会抖动。
-                if (g_active) g_auto_return_requested = true;
+                // Explicit storage-owner transfer is the preferred fast path.
+                if (g_active && g_host_release != HostRelease::OwnerApp) {
+                    record_host_release(HostRelease::OwnerApp);
+                }
+            } else if (event->mount_point == TINYUSB_MSC_STORAGE_MOUNT_USB) {
+                clear_host_release();
+                if (g_active) g_host_attached = tud_mounted();
             }
             break;
         case TINYUSB_MSC_EVENT_MOUNT_FAILED:
@@ -267,8 +320,8 @@ esp_err_t usb_storage_service_start()
 
     g_host_seen = false;
     g_host_attached = false;
-    g_host_ejected = false;
-    g_auto_return_requested = false;
+    clear_host_release();
+    g_return_permission = ReturnPermission::None;
     g_service_start_tick = 0;
     g_host_release_tick = 0;
     g_last_link_speed_mbps.store(0U, std::memory_order_relaxed);
@@ -305,7 +358,7 @@ esp_err_t usb_storage_service_start()
     ret = install_tinyusb_msc();
     if (ret != ESP_OK) {
         g_active = false;
-        g_auto_return_requested = false;
+        clear_host_release();
         goto fail;
     }
     ESP_LOGI(TAG, "FakePod USB服务已启动：TF=HS MSC-only；Type-C数据方向，等待Host协商");
@@ -330,13 +383,42 @@ esp_err_t usb_storage_service_stop()
 {
     if (!g_active && !usb_storage_service_has_raw_owner()) return ESP_OK;
 
+    // A queued auto-return may lose its permission before the worker runs.
+    // Revalidate before changing the LUN/raw TF owner. A user-confirmed
+    // recovery and the existing explicit maintenance stop retain their semantics.
+    const ReturnPermission permission = g_return_permission.load();
+    if (permission == ReturnPermission::HostRelease || permission == ReturnPermission::NeverConnected) {
+        const HostRelease reason = ready_host_release();
+        if (reason == HostRelease::None &&
+            !(permission == ReturnPermission::NeverConnected && never_connected_ready())) {
+            ESP_LOGW(TAG, "USB Host已重新连接或收回LUN：取消本次自动归还");
+            return ESP_ERR_INVALID_STATE;
+        }
+        // Close the USB data path before deleting a released LUN, so a later
+        // host rediscovery cannot start new I/O while deferred writes drain.
+        // DETACHED alone does not prove that the host flushed its own caches;
+        // the user must still perform OS safe eject before disconnecting.
+        if (!tud_disconnect()) {
+            ESP_LOGW(TAG, "USB断开失败：保留MSC及TF独占，稍后重试");
+            return ESP_ERR_INVALID_STATE;
+        }
+        // The callback may have observed a reset/new session during close.
+        // In that case keep the raw owner and wait for fresh release evidence.
+        if (ready_host_release() == HostRelease::None &&
+            !(permission == ReturnPermission::NeverConnected && never_connected_ready())) {
+            ESP_LOGW(TAG, "USB关闭期间释放状态变化：保留TF独占，等待新释放信号");
+            return ESP_ERR_INVALID_STATE;
+        }
+    }
+
     esp_err_t ret = delete_storage_after_host_release();
     if (ret != ESP_OK) return ret;
 
     // storage/LUN 已经安全删除，此刻先释放 raw SDMMC，确保下一步普通 VFS 可以重新接管。
     raw_sd_cleanup();
     g_active = false;
-    g_auto_return_requested = false;
+    clear_host_release();
+    g_return_permission = ReturnPermission::None;
 
     // The LUN has been safely removed. Tear down OTG; no resident TinyUSB
     // profile. Native USB Serial/JTAG is available in the other orientation.
@@ -350,7 +432,6 @@ esp_err_t usb_storage_service_stop()
 
     g_host_seen = false;
     g_host_attached = false;
-    g_host_ejected = false;
     g_service_start_tick = 0;
     g_host_release_tick = 0;
     ESP_LOGI(TAG, "USB MSC服务已停止：raw SDMMC已释放，last_link=%lu Mbps，等待普通VFS重新挂载",
@@ -375,26 +456,19 @@ uint32_t usb_storage_service_connected_speed_mbps()
 
 bool usb_storage_service_auto_return_requested()
 {
-    return g_active && !g_runtime_transitioning && g_auto_return_requested;
+    if (!g_active || g_runtime_transitioning) return false;
+    if (g_return_retry_pending &&
+        xTaskGetTickCount() - g_return_retry_tick.load() < pdMS_TO_TICKS(kAutoRetryMs)) {
+        return false;
+    }
+    // Never auto-return just because a cable/host was never connected.
+    return ready_host_release() != HostRelease::None;
 }
 
 bool usb_storage_service_host_safe_to_return()
 {
     if (!g_active || g_runtime_transitioning) return false;
-
-    // V3.5 实机确认：Windows 安全弹出最终会产生 MSC MOUNT_COMPLETE owner=APP。
-    // 首次 TinyUSB 枚举也可能出现 DETACHED，因此不再把 device detach 单独当作自动安全信号。
-    if (g_auto_return_requested && g_host_release_tick != 0 &&
-        xTaskGetTickCount() - g_host_release_tick >= pdMS_TO_TICKS(250)) {
-        return true;
-    }
-
-    // 如果根本没有电脑枚举过设备，1.5 秒后仍允许手动恢复。
-    if (!g_host_seen && g_service_start_tick != 0 &&
-        xTaskGetTickCount() - g_service_start_tick >= pdMS_TO_TICKS(1500)) {
-        return true;
-    }
-    return false;
+    return ready_host_release() != HostRelease::None || never_connected_ready();
 }
 
 bool usb_storage_service_begin_runtime_transition()
@@ -418,22 +492,34 @@ bool usb_storage_service_begin_runtime_return(bool user_confirmed_eject)
 {
     if (!g_active || g_runtime_transitioning) return false;
 
-    const bool host_reported_safe = usb_storage_service_host_safe_to_return();
-    if (!host_reported_safe && !user_confirmed_eject) return false;
+    const HostRelease reason = ready_host_release();
+    const bool no_host = never_connected_ready();
+    if (!user_confirmed_eject && reason == HostRelease::None && !no_host) return false;
 
-    if (!host_reported_safe && user_confirmed_eject) {
-        // 手动按钮仍作为兜底；正常 V3.5 流程由 owner=APP 自动触发。
-        ESP_LOGW(TAG, "使用用户确认执行MSC热归还：未收到owner=APP，确认电脑已安全弹出");
+    if (user_confirmed_eject && reason == HostRelease::None && !no_host) {
+        ESP_LOGW(TAG, "使用用户确认执行MSC热归还：确认电脑已安全弹出");
     }
 
-    g_auto_return_requested = false;
-    g_runtime_transitioning = true;
+    bool expected = false;
+    if (!g_runtime_transitioning.compare_exchange_strong(expected, true)) return false;
+    g_return_permission = user_confirmed_eject ? ReturnPermission::User :
+        reason != HostRelease::None ? ReturnPermission::HostRelease : ReturnPermission::NeverConnected;
+    // Do not consume release evidence until stop succeeds. A failed task
+    // allocation or a busy deferred-write queue must permit automatic retry.
+    ESP_LOGI(TAG, "MSC热归还请求：source=%s",
+        user_confirmed_eject ? "manual" : reason == HostRelease::OwnerApp ? "owner=APP" :
+        reason == HostRelease::Detached ? "stable_detach" : "never_connected");
     return true;
 }
 
 void usb_storage_service_cancel_runtime_return()
 {
-    if (g_active) g_runtime_transitioning = false;
+    if (g_active) {
+        g_return_permission = ReturnPermission::None;
+        g_return_retry_tick = xTaskGetTickCount();
+        g_return_retry_pending = true;
+        g_runtime_transitioning = false;
+    }
 }
 
 void usb_storage_service_finish_runtime_return(bool app_storage_ready)
