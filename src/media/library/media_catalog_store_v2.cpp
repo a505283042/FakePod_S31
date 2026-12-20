@@ -35,6 +35,15 @@ static constexpr uint32_t MAX_LYRICS_REFS_V2 = 400000;
 static constexpr uint32_t MAX_ARTWORK_REFS_V2 = 100000;
 static constexpr uint32_t MAX_STRING_POOL_V2 = 32U * 1024U * 1024U;
 static constexpr uint16_t SECTION_COUNT_V2 = 7;
+static constexpr TickType_t LOCAL_CATALOG_SD_LOCK_TIMEOUT = pdMS_TO_TICKS(5000);
+
+// FAT open errors caused by memory pressure or I/O are not missing files.
+static esp_err_t catalog_read_open_error(int error)
+{
+    if (error == ENOENT || error == ENOTDIR) return ESP_ERR_NOT_FOUND;
+    if (error == ENOMEM) return ESP_ERR_NO_MEM;
+    return ESP_FAIL;
+}
 
 enum CatalogSectionTypeV2 : uint32_t
 {
@@ -823,10 +832,12 @@ static __attribute__((noinline)) esp_err_t load_catalog_file(
     struct stat &info = scratch->file_info;
     MusicCatalogV2 &loaded = scratch->loaded;
 
+    errno = 0;
     FILE *file = fopen(path, "rb");
     if (file == nullptr) {
+        const esp_err_t ret = catalog_read_open_error(errno);
         heap_caps_free(scratch);
-        return ESP_ERR_NOT_FOUND;
+        return ret;
     }
 
     const bool header_ok = fread(&header, 1, sizeof(header), file) == sizeof(header) &&
@@ -844,10 +855,19 @@ static __attribute__((noinline)) esp_err_t load_catalog_file(
         header.track_artist_ref_count <= MAX_TRACK_ARTIST_REFS_V2 &&
         header.lyrics_ref_count <= MAX_LYRICS_REFS_V2 &&
         header.artwork_ref_count <= MAX_ARTWORK_REFS_V2 &&
-        stat(path, &info) == 0 && info.st_size >= 0 &&
-        static_cast<uint64_t>(info.st_size) == header.file_size &&
         section_table_valid(header, sections);
     if (!header_ok) {
+        const bool io_error = ferror(file) != 0;
+        fclose(file);
+        heap_caps_free(scratch);
+        return io_error ? ESP_FAIL : ESP_ERR_INVALID_RESPONSE;
+    }
+    if (stat(path, &info) != 0) {
+        fclose(file);
+        heap_caps_free(scratch);
+        return ESP_FAIL;
+    }
+    if (info.st_size < 0 || static_cast<uint64_t>(info.st_size) != header.file_size) {
         fclose(file);
         heap_caps_free(scratch);
         return ESP_ERR_INVALID_RESPONSE;
@@ -1056,12 +1076,13 @@ static __attribute__((noinline)) esp_err_t load_catalog_file(
         ok = crc32_end(crc) == sections[6].crc32;
         catalog_load_cooperative_cpu_end(cooperative_sd);
     }
+    const bool io_error = ferror(file) != 0;
     fclose(file);
 
     if (!ok || crc32_end(payload_crc) != header.payload_crc32) {
         media_catalog_v2_release(&loaded);
         heap_caps_free(scratch);
-        return ESP_ERR_INVALID_CRC;
+        return io_error ? ESP_FAIL : ESP_ERR_INVALID_CRC;
     }
     catalog_load_cooperative_cpu_begin(cooperative_sd);
     const esp_err_t semantic_ret = media_catalog_v2_validate(&loaded);
@@ -1095,10 +1116,9 @@ static __attribute__((noinline)) esp_err_t load_manifest_file(
     }
     *out_records = nullptr;
     *out_count = 0;
+    errno = 0;
     FILE *file = fopen(path, "rb");
-    if (file == nullptr) {
-        return ESP_ERR_NOT_FOUND;
-    }
+    if (file == nullptr) return catalog_read_open_error(errno);
     ManifestFileHeaderV2 header = {};
     if (fread(&header, 1, sizeof(header), file) != sizeof(header) ||
         memcmp(header.magic, "FPMNFV2", 7) != 0 ||
@@ -1109,8 +1129,9 @@ static __attribute__((noinline)) esp_err_t load_manifest_file(
         header.record_count > MAX_TRACKS_V2 ||
         header.index_payload_crc32 != expected_index_crc ||
         header.signature_mode != SIGNATURE_MODE_FAST_V2) {
+        const bool io_error = ferror(file) != 0;
         fclose(file);
-        return ESP_ERR_INVALID_RESPONSE;
+        return io_error ? ESP_FAIL : ESP_ERR_INVALID_RESPONSE;
     }
 
     MediaManifestRecordV2 *records = nullptr;
@@ -1143,11 +1164,12 @@ static __attribute__((noinline)) esp_err_t load_manifest_file(
         records[i].file_size_bytes = row.file_size_bytes;
         records[i].modified_time = row.modified_time;
     }
+    const bool io_error = ferror(file) != 0;
     fclose(file);
     crc = crc32_end(crc);
     if (!ok || crc != header.payload_crc32) {
         heap_caps_free(records);
-        return ESP_ERR_INVALID_CRC;
+        return io_error ? ESP_FAIL : ESP_ERR_INVALID_CRC;
     }
     *out_records = records;
     *out_count = header.record_count;
@@ -1399,7 +1421,7 @@ esp_err_t media_catalog_store_v2_load(MediaCatalogSnapshotV2 *snapshot)
     }
     media_catalog_store_v2_release(snapshot);
 
-    StorageSdLockGuard sd_lock;
+    StorageSdLockGuard sd_lock(LOCAL_CATALOG_SD_LOCK_TIMEOUT);
     if (!sd_lock.locked()) {
         return ESP_ERR_TIMEOUT;
     }
@@ -1418,6 +1440,7 @@ esp_err_t media_catalog_store_v2_load(MediaCatalogSnapshotV2 *snapshot)
     };
 
     esp_err_t last_error = ESP_ERR_NOT_FOUND;
+    esp_err_t transient_error = ESP_OK;
     for (const Candidate &candidate : candidates) {
         MediaCatalogSnapshotV2 loaded = {};
         const esp_err_t ret = load_pair(
@@ -1440,15 +1463,16 @@ esp_err_t media_catalog_store_v2_load(MediaCatalogSnapshotV2 *snapshot)
         if (ret != ESP_ERR_NOT_FOUND) {
             ESP_LOGW(TAG, "V2 候选无效：%s index=%s ret=%s",
                 candidate.name, candidate.index_path, esp_err_to_name(ret));
-            if (candidate.source == MediaCatalogLoadSourceV2::Temp) {
-                // 无效 tmp 只是上次中断事务的残留，清掉避免每次启动重复尝试/告警。
-                remove(candidate.index_path);
-                remove(candidate.manifest_path);
+            // A read/validation failure can be caused by TF I/O or memory
+            // pressure. Keep all candidate files until a new transaction can
+            // safely replace them, particularly the last recoverable tmp pair.
+            if (ret == ESP_ERR_NO_MEM || ret == ESP_ERR_TIMEOUT || ret == ESP_FAIL) {
+                transient_error = ret;
             }
             last_error = ret;
         }
     }
-    return last_error == ESP_ERR_NOT_FOUND ? ESP_ERR_NOT_FOUND : last_error;
+    return transient_error != ESP_OK ? transient_error : last_error;
 }
 
 bool media_catalog_store_v2_find(
@@ -1549,7 +1573,7 @@ esp_err_t media_catalog_store_v2_commit(
     }
 
     // Catalog build/CRC 全部在锁外完成；从目录检查开始才进入全局 SD 事务。
-    StorageSdLockGuard sd_lock;
+    StorageSdLockGuard sd_lock(LOCAL_CATALOG_SD_LOCK_TIMEOUT);
     if (!sd_lock.locked()) {
         heap_caps_free(scratch);
         return ESP_ERR_TIMEOUT;

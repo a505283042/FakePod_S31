@@ -44,6 +44,14 @@ static constexpr int64_t SLOW_SCAN_STAGE_WARN_US = 500000LL;
 static constexpr size_t SCAN_YIELD_INTERVAL_TRACKS = 8U;
 static constexpr TickType_t LIBRARY_SD_LOCK_TIMEOUT = pdMS_TO_TICKS(2000);
 
+static void media_library_log_memory(const char *stage, size_t tracks)
+{
+    ESP_LOGI(TAG, "LIB_MEM stage=%s tracks=%u psram_free=%u largest=%u",
+        stage, static_cast<unsigned>(tracks),
+        static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)),
+        static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)));
+}
+
 // 目录扫描期间文件可能被外部操作瞬间删除；ENOENT/ENOTDIR 按“本轮不存在”处理。
 static bool media_library_errno_is_missing(int error_code)
 {
@@ -210,9 +218,12 @@ static bool media_library_ensure_entry_capacity(size_t required)
         next_capacity *= 2;
     }
     void *next = media_psram_realloc(g_entries, next_capacity * sizeof(MediaEntry));
-    if (next == nullptr) {
-        return false;
+    if (next == nullptr && next_capacity != required) {
+        // Doubling can fail even when the exact next entry still fits.
+        next_capacity = required;
+        next = media_psram_realloc(g_entries, next_capacity * sizeof(MediaEntry));
     }
+    if (next == nullptr) return false;
     g_entries = static_cast<MediaEntry *>(next);
     g_entry_capacity = next_capacity;
     return true;
@@ -228,9 +239,11 @@ static bool media_library_ensure_path_capacity(size_t required)
         next_capacity *= 2;
     }
     void *next = media_psram_realloc(g_path_pool, next_capacity);
-    if (next == nullptr) {
-        return false;
+    if (next == nullptr && next_capacity != required) {
+        next_capacity = required;
+        next = media_psram_realloc(g_path_pool, next_capacity);
     }
+    if (next == nullptr) return false;
     g_path_pool = static_cast<char *>(next);
     g_path_capacity = next_capacity;
     return true;
@@ -329,9 +342,11 @@ static bool directory_stack_push(DirectoryStack *stack, const char *path, uint8_
     if (stack->count == stack->capacity) {
         size_t next_capacity = stack->capacity == 0 ? INITIAL_DIR_CAPACITY : stack->capacity * 2;
         void *next = media_psram_realloc(stack->items, next_capacity * sizeof(DirectoryStackItem));
-        if (next == nullptr) {
-            return false;
+        if (next == nullptr && next_capacity != stack->count + 1U) {
+            next_capacity = stack->count + 1U;
+            next = media_psram_realloc(stack->items, next_capacity * sizeof(DirectoryStackItem));
         }
+        if (next == nullptr) return false;
         stack->items = static_cast<DirectoryStackItem *>(next);
         stack->capacity = next_capacity;
     }
@@ -506,9 +521,11 @@ static char *media_library_build_scan_path(
             next_capacity *= 2U;
         }
         void *next = media_psram_realloc(scratch->scan_path, next_capacity);
-        if (next == nullptr) {
-            return nullptr;
+        if (next == nullptr && next_capacity != required) {
+            next_capacity = required;
+            next = media_psram_realloc(scratch->scan_path, next_capacity);
         }
+        if (next == nullptr) return nullptr;
         scratch->scan_path = static_cast<char *>(next);
         scratch->scan_path_capacity = next_capacity;
     }
@@ -557,7 +574,8 @@ static int media_library_compare_entries(const void *left, const void *right)
     const MediaEntry *b = static_cast<const MediaEntry *>(right);
     const char *path_a = g_path_pool + a->path_offset;
     const char *path_b = g_path_pool + b->path_offset;
-    return strcasecmp(path_a, path_b);
+    const int folded = strcasecmp(path_a, path_b);
+    return folded != 0 ? folded : strcmp(path_a, path_b);
 }
 
 static void media_library_sort_entries()
@@ -569,51 +587,14 @@ static void media_library_sort_entries()
     LIB_BOOT_LOGI("排序完成：按完整 UTF-8 路径排序，共 %u 首", static_cast<unsigned>(g_entry_count));
 }
 
-static bool media_library_repack_sorted_path_pool()
-{
-    if (g_entry_count == 0) {
-        return true;
-    }
-    if (g_entries == nullptr || g_path_pool == nullptr || g_path_size == 0) {
-        return false;
-    }
-
-    // readdir 顺序不保证跨启动稳定。排序完成后按最终 Track 顺序重新打包路径池，
-    // 让 path_offset 与二进制 payload CRC 都具有确定性，未变化曲库才能真正跳过写盘。
-    char *sorted_pool = static_cast<char *>(
-        heap_caps_malloc(g_path_size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)
-    );
-    if (sorted_pool == nullptr) {
-        return false;
-    }
-
-    size_t next_offset = 0;
-    for (size_t i = 0; i < g_entry_count; ++i) {
-        const char *path = g_path_pool + g_entries[i].path_offset;
-        const size_t length = strlen(path) + 1;
-        if (next_offset + length > g_path_size) {
-            heap_caps_free(sorted_pool);
-            return false;
-        }
-        memcpy(sorted_pool + next_offset, path, length);
-        g_entries[i].path_offset = static_cast<uint32_t>(next_offset);
-        next_offset += length;
-    }
-
-    heap_caps_free(g_path_pool);
-    g_path_pool = sorted_pool;
-    g_path_size = next_offset;
-    g_path_capacity = next_offset;
-    return true;
-}
-
 static esp_err_t media_library_scan_with_scratch(
     MediaLibraryScanScratch *scratch,
     bool replace_runtime_catalog,
     MusicCatalogV2 *out_retired,
     MediaLibraryChangeSummary *out_changes,
     MediaLibraryScanEventCallback on_scan_event,
-    void *callback_context)
+    void *callback_context,
+    bool basic_only = false)
 {
     if (scratch == nullptr || (replace_runtime_catalog && out_retired == nullptr)) {
         return ESP_ERR_INVALID_ARG;
@@ -624,6 +605,7 @@ static esp_err_t media_library_scan_with_scratch(
     media_library_reset_build_state(replace_runtime_catalog);
     LIB_BOOT_LOGI("开始递归扫描：%s", MUSIC_ROOT);
     const int64_t start_us = esp_timer_get_time();
+    media_library_log_memory(basic_only ? "basic_begin" : "scan_begin", 0U);
 
     // Stage 10.2 优先加载正式 V2 Catalog/Manifest。第一次从 Stage 10.0 升级时，
     // 若 V2 尚不存在则只把 V1 当作迁移源复用技术信息，之后不再写回 V1。
@@ -636,8 +618,18 @@ static esp_err_t media_library_scan_with_scratch(
     MediaTechnicalInfo &technical = scratch->technical;
     MusicCatalogV2 &next_catalog = scratch->next_catalog;
 
-    const bool have_previous_v2 = media_catalog_store_v2_load(&previous_v2) == ESP_OK;
-    const bool have_previous_v1 = !have_previous_v2 && media_index_store_load(&previous_v1) == ESP_OK;
+    // Recovery must be independent of the cache and of expensive optional probes.
+    const esp_err_t cache_load_ret = basic_only ? ESP_ERR_NOT_FOUND :
+        media_catalog_store_v2_load(&previous_v2);
+    const bool have_previous_v2 = cache_load_ret == ESP_OK;
+    const bool cache_uncertain = cache_load_ret == ESP_ERR_NO_MEM ||
+        cache_load_ret == ESP_ERR_TIMEOUT || cache_load_ret == ESP_FAIL;
+    const bool have_previous_v1 = !basic_only && !have_previous_v2 &&
+        media_index_store_load(&previous_v1) == ESP_OK;
+    if (cache_uncertain) {
+        ESP_LOGW(TAG, "LIB_RECOVERY: 旧索引暂时无法验证 ret=%s，本轮不覆盖旧索引",
+            esp_err_to_name(cache_load_ret));
+    }
     // 正常开机的已有 V2 曲库以“新增/删除/改名发现”为主：目录项里已经确认旧路径仍存在时，
     // 直接复用旧 Manifest 的 size/mtime，不再对上千首旧歌逐个 stat(full_path)。
     // USB MSC 归还属于严格热刷新，仍逐首校验 size+mtime，从而保留同名覆盖/修改检测能力。
@@ -670,6 +662,9 @@ static esp_err_t media_library_scan_with_scratch(
         ESP_LOGW(TAG, "曲库单曲异常：%s，%s",
             path != nullptr ? path : "<unknown>", reason != nullptr ? reason : "未知原因");
     };
+    if (basic_only) {
+        record_scan_issue(MUSIC_ROOT, "恢复模式：仅建立完整文件路径列表，附加信息待下次完善");
+    }
     bool changes_notified = false;
     const auto notify_changes_detected = [&]() {
         if (!changes_notified && on_scan_event != nullptr) {
@@ -837,10 +832,10 @@ static esp_err_t media_library_scan_with_scratch(
         // 完整 readdir 一遍建立歌词索引，反而会让“全量无变化”启动多出一次目录遍历。
         // 因此 V2 增量沿用按需歌词探测，只对真正需要重扫 Metadata 的少量歌曲付出成本。
         directory_lrc_index_release(&directory_lrc_index);
-        if (!have_previous_v2 && !have_previous_v1) {
+        if (!basic_only && !have_previous_v2 && !have_previous_v1) {
             StorageSdLockGuard sd_lock(LIBRARY_SD_LOCK_TIMEOUT);
             if (!sd_lock.locked()) {
-                storage_timeout = true;
+                record_scan_issue(directory, "歌词目录索引等待TF超时，忽略外置歌词");
             } else {
                 const esp_err_t lrc_index_ret = directory_lrc_index_build(dir, &directory_lrc_index);
                 if (lrc_index_ret == ESP_ERR_NO_MEM) {
@@ -849,19 +844,11 @@ static esp_err_t media_library_scan_with_scratch(
                 }
             }
         }
-        if (storage_timeout || out_of_memory) {
-            StorageSdLockGuard sd_lock(LIBRARY_SD_LOCK_TIMEOUT);
-            if (sd_lock.locked()) {
-                closedir(dir);
-            }
-            heap_caps_free(directory);
-            break;
-        }
-
-        // 每个目录只探测一次 fallback，避免每首歌重复 stat/打开 cover.*。
+         // 每个目录只探测一次 fallback，避免每首歌重复 stat/打开 cover.*。
         // directory_cover 使用 PSRAM scratch，避免把 locator 生命周期压在 main task 栈上。
         media_artwork_build_release_v2(&directory_cover);
-        const esp_err_t directory_cover_ret = media_artwork_find_directory_fallback_v2(directory, &directory_cover);
+        const esp_err_t directory_cover_ret = basic_only ? ESP_OK :
+            media_artwork_find_directory_fallback_v2(directory, &directory_cover);
         if (directory_cover_ret == ESP_ERR_TIMEOUT) {
             ESP_LOGW(TAG, "目录封面探测等待TF锁超时，本目录按无fallback继续：%s", directory);
             media_artwork_build_release_v2(&directory_cover);
@@ -989,6 +976,13 @@ static esp_err_t media_library_scan_with_scratch(
             if (S_ISREG(info.st_mode)) {
                 MediaFormat format = MediaFormat::Unknown;
                 if (media_library_detect_format(entry->d_name, &format)) {
+                    // Reserve the indispensable record and path BEFORE optional
+                    // parsers allocate anything for this song.
+                    if (!media_library_ensure_entry_capacity(g_entry_count + 1U) ||
+                        !media_library_ensure_path_capacity(g_path_size + strlen(full_path) + 1U)) {
+                        out_of_memory = true;
+                        break;
+                    }
                     technical = {};
                     MediaMetadataBuildV2 *metadata_build = nullptr;
                     MediaArtworkBuildV2 *artwork_build = nullptr;
@@ -1038,7 +1032,8 @@ static esp_err_t media_library_scan_with_scratch(
                                         heap_caps_calloc(1, sizeof(MediaMetadataBuildV2), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)
                                     );
                                     if (metadata_build == nullptr) {
-                                        out_of_memory = true;
+                                        metadata_failed_count++;
+                                        record_scan_issue(full_path, "旧Metadata克隆内存不足，尝试重新扫描");
                                     } else {
                                         const esp_err_t clone_ret = media_metadata_clone_from_catalog_v2(
                                             &previous_v2.catalog, old_track_index, metadata_build
@@ -1050,9 +1045,8 @@ static esp_err_t media_library_scan_with_scratch(
                                             media_metadata_build_release(metadata_build);
                                             heap_caps_free(metadata_build);
                                             metadata_build = nullptr;
-                                            if (clone_ret == ESP_ERR_NO_MEM) {
-                                                out_of_memory = true;
-                                            }
+                                            metadata_failed_count++;
+                                            record_scan_issue(full_path, "旧Metadata克隆失败，尝试重新扫描");
                                         }
                                     }
                                 }
@@ -1076,7 +1070,8 @@ static esp_err_t media_library_scan_with_scratch(
                                             heap_caps_calloc(1, sizeof(MediaArtworkBuildV2), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)
                                         );
                                         if (artwork_build == nullptr) {
-                                            out_of_memory = true;
+                                            artwork_failed_count++;
+                                            record_scan_issue(full_path, "旧封面克隆内存不足，尝试重新扫描");
                                         } else {
                                             const esp_err_t artwork_clone_ret = media_artwork_clone_from_catalog_v2(
                                                 &previous_v2.catalog, old_track_index, &directory_cover, artwork_build, &artwork_unchanged
@@ -1092,9 +1087,8 @@ static esp_err_t media_library_scan_with_scratch(
                                                 media_artwork_build_release_v2(artwork_build);
                                                 heap_caps_free(artwork_build);
                                                 artwork_build = nullptr;
-                                                if (artwork_clone_ret == ESP_ERR_NO_MEM) {
-                                                    out_of_memory = true;
-                                                }
+                                                artwork_failed_count++;
+                                                record_scan_issue(full_path, "旧封面克隆失败，尝试重新扫描");
                                             }
                                         }
                                     }
@@ -1103,7 +1097,8 @@ static esp_err_t media_library_scan_with_scratch(
                                         heap_caps_calloc(1, sizeof(MediaArtworkBuildV2), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)
                                     );
                                     if (artwork_build == nullptr) {
-                                        out_of_memory = true;
+                                        artwork_failed_count++;
+                                        record_scan_issue(full_path, "旧封面克隆内存不足，尝试重新扫描");
                                     } else {
                                         const esp_err_t artwork_clone_ret = media_artwork_clone_from_catalog_v2(
                                             &previous_v2.catalog, old_track_index, &directory_cover, artwork_build, &artwork_unchanged
@@ -1119,9 +1114,8 @@ static esp_err_t media_library_scan_with_scratch(
                                             media_artwork_build_release_v2(artwork_build);
                                             heap_caps_free(artwork_build);
                                             artwork_build = nullptr;
-                                            if (artwork_clone_ret == ESP_ERR_NO_MEM) {
-                                                out_of_memory = true;
-                                            }
+                                            artwork_failed_count++;
+                                            record_scan_issue(full_path, "旧封面克隆失败，尝试重新扫描");
                                         }
                                     }
                                 }
@@ -1172,9 +1166,9 @@ static esp_err_t media_library_scan_with_scratch(
                     // 都不会再为“技术探测 / Metadata / 封面索引”分别重新按路径打开同一个文件。
                     // 对大目录而言 fopen(path) 的 FAT 长文件名查找往往比解析本身更贵，因此这里
                     // 优先保证“一首需要深度解析的音频 = 一次打开”，各解析器内部只做 fseek 复位。
-                    const bool need_probe_scan = deep_probe_format && !reused;
-                    const bool need_metadata_scan = deep_probe_format && !metadata_reused;
-                    const bool need_artwork_scan = deep_probe_format && !artwork_reused;
+                    const bool need_probe_scan = !basic_only && deep_probe_format && !reused;
+                    const bool need_metadata_scan = !basic_only && deep_probe_format && !metadata_reused;
+                    const bool need_artwork_scan = !basic_only && deep_probe_format && !artwork_reused;
                     bool shared_deep_scan_handled = false;
                     if (deep_probe_format &&
                         (need_probe_scan || need_metadata_scan || need_artwork_scan)) {
@@ -1182,7 +1176,12 @@ static esp_err_t media_library_scan_with_scratch(
                         const int64_t open_started_us = esp_timer_get_time();
                         StorageSdLockGuard sd_lock(LIBRARY_SD_LOCK_TIMEOUT);
                         if (!sd_lock.locked()) {
-                            storage_timeout = true;
+                            // The path and file signature were already confirmed.
+                            // Technical/tag/cover probing is optional, not a directory failure.
+                            if (need_probe_scan) probe_failed_count++;
+                            if (need_metadata_scan) metadata_failed_count++;
+                            if (need_artwork_scan) artwork_failed_count++;
+                            record_scan_issue(full_path, "附加信息等待TF访问超时，保留基础条目");
                         } else {
                             FILE *shared_file = fopen(full_path, "rb");
                             log_slow_scan_stage("文件打开", full_path, open_started_us);
@@ -1224,7 +1223,7 @@ static esp_err_t media_library_scan_with_scratch(
                                         technical = {};
                                         probe_failed_count++;
                                         if (probe_ret == ESP_ERR_NO_MEM) {
-                                            out_of_memory = true;
+                                            record_scan_issue(full_path, "技术探测内存不足，播放时重新探测，保留基础条目");
                                         } else if (format == MediaFormat::OPUS) {
                                             if (probe_ret == ESP_ERR_NOT_SUPPORTED) {
                                                 record_scan_issue(full_path, "暂不支持该 Ogg Opus 结构，已保留基础条目");
@@ -1390,7 +1389,7 @@ static esp_err_t media_library_scan_with_scratch(
 
                     // 非 MP3/FLAC 不需要深度打开；这里只保留目录 fallback artwork 的原行为。
                     // MP3/FLAC 需要重新解析时已经由上面的 shared_file 一次完成，不能再二次 fopen。
-                    if (!shared_deep_scan_handled && !artwork_reused) {
+                    if (!basic_only && !shared_deep_scan_handled && !artwork_reused) {
                         artwork_build = static_cast<MediaArtworkBuildV2 *>(
                             heap_caps_calloc(1, sizeof(MediaArtworkBuildV2), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)
                         );
@@ -1516,11 +1515,16 @@ static esp_err_t media_library_scan_with_scratch(
                 }
             }
         }
+        // A timed-out directory walk still owns a VFS handle. Give cleanup a
+        // separate finite lock window before any retry; never close without the SD lock.
         {
-            StorageSdLockGuard sd_lock(LIBRARY_SD_LOCK_TIMEOUT);
+            StorageSdLockGuard sd_lock(pdMS_TO_TICKS(5000));
             if (sd_lock.locked()) {
-                closedir(dir);
+                if (closedir(dir) != 0) {
+                    media_library_record_scan_io_error(scratch, "closedir", directory, errno);
+                }
             } else {
+                ESP_LOGE(TAG, "LIB_RECOVERY: TF锁超时，无法安全关闭目录句柄：%s", directory);
                 storage_timeout = true;
             }
         }
@@ -1530,6 +1534,7 @@ static esp_err_t media_library_scan_with_scratch(
     }
     directory_stack_destroy(&stack);
     const int64_t scan_walk_finished_us = esp_timer_get_time();
+    media_library_log_memory("scan_walk_done", g_entry_count);
 
     if (scan_io_error) {
         ESP_LOGE(TAG, "扫描遇到TF/FAT I/O异常：stage=%s errno=%d path=%s；本轮不发布残缺Catalog",
@@ -1542,6 +1547,11 @@ static esp_err_t media_library_scan_with_scratch(
             const uint32_t fallback_crc = previous_v2.index_crc32;
             next_catalog = previous_v2.catalog;
             previous_v2.catalog = {};
+            // The directory walk is already over; don't retain one full scratch
+            // catalog while allocating artist/album/decade groups.
+            media_catalog_store_v2_release(&previous_v2);
+            media_index_store_release(&previous_v1);
+            media_library_release_build_buffers();
             const esp_err_t publish_ret = media_catalog_v2_publish(&next_catalog, fallback_crc);
             if (publish_ret == ESP_OK) {
                 media_catalog_store_v2_release(&previous_v2);
@@ -1624,13 +1634,9 @@ static esp_err_t media_library_scan_with_scratch(
             (added_count > 0U || removed_count > 0U || updated_count > 0U);
     };
 
-    if (!media_library_repack_sorted_path_pool()) {
-        ESP_LOGE(TAG, "排序后重建确定性路径池失败");
-        media_catalog_store_v2_release(&previous_v2);
-        media_index_store_release(&previous_v1);
-        media_library_reset_build_state(replace_runtime_catalog);
-        return ESP_ERR_NO_MEM;
-    }
+    // The V2 builder copies paths in sorted record order and the manifest
+    // CRC uses sorted record attributes, not scratch offsets. Keep the original
+    // scratch path pool instead of allocating a redundant full-size copy.
 
     // 去重：Catalog 校验要求路径在忽略大小写比较下严格递增；FAT 卡上若残留
     // 仅大小写不同的重复条目，整库构建会直接失败。这里保留排序后的第一条，
@@ -1684,6 +1690,9 @@ static esp_err_t media_library_scan_with_scratch(
         next_catalog = previous_v2.catalog;
         previous_v2.catalog = {};
         const uint32_t source_crc = previous_v2.index_crc32;
+        media_catalog_store_v2_release(&previous_v2);
+        media_index_store_release(&previous_v1);
+        media_library_release_build_buffers();
         const esp_err_t publish_ret = replace_runtime_catalog
             ? media_catalog_v2_replace_quiesced(&next_catalog, source_crc, out_retired)
             : media_catalog_v2_publish(&next_catalog, source_crc);
@@ -1786,68 +1795,37 @@ static esp_err_t media_library_scan_with_scratch(
             if (deep_probe_format && entry.metadata_build == nullptr &&
                 (old_track->metadata_flags & MEDIA_TRACK_META_SCANNED_V2) != 0U) {
                 entry.metadata_build = static_cast<MediaMetadataBuildV2 *>(
-                    heap_caps_calloc(1, sizeof(MediaMetadataBuildV2), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)
-                );
+                    heap_caps_calloc(1, sizeof(MediaMetadataBuildV2), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+                if (entry.metadata_build != nullptr) {
+                    const esp_err_t clone_ret = media_metadata_clone_from_catalog_v2(
+                        &previous_v2.catalog, old_track_index, entry.metadata_build);
+                    if (clone_ret != ESP_OK) media_library_drop_metadata(&entry);
+                }
                 if (entry.metadata_build == nullptr) {
-                    out_of_memory = true;
-                    break;
+                    metadata_failed_count++;
+                    record_scan_issue(path, "旧Metadata补齐失败，保留文件名基础条目");
+                } else {
+                    hydrated_metadata_clone_count++;
                 }
-                const esp_err_t clone_ret = media_metadata_clone_from_catalog_v2(
-                    &previous_v2.catalog, old_track_index, entry.metadata_build);
-                if (clone_ret != ESP_OK) {
-                    media_metadata_build_release(entry.metadata_build);
-                    heap_caps_free(entry.metadata_build);
-                    entry.metadata_build = nullptr;
-                    if (clone_ret == ESP_ERR_NO_MEM) {
-                        out_of_memory = true;
-                    } else {
-                        ESP_LOGE(TAG, "延迟补齐旧 Metadata 失败：%s ret=%s", path, esp_err_to_name(clone_ret));
-                        media_catalog_store_v2_release(&previous_v2);
-                        media_index_store_release(&previous_v1);
-                        media_library_reset_build_state(replace_runtime_catalog);
-                        return clone_ret;
-                    }
-                    break;
-                }
-                hydrated_metadata_clone_count++;
             }
 
             if (entry.artwork_build == nullptr &&
                 old_track->artwork_ref_id != MEDIA_CATALOG_INVALID_ID_V2) {
                 entry.artwork_build = static_cast<MediaArtworkBuildV2 *>(
-                    heap_caps_calloc(1, sizeof(MediaArtworkBuildV2), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)
-                );
+                    heap_caps_calloc(1, sizeof(MediaArtworkBuildV2), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+                if (entry.artwork_build != nullptr) {
+                    const esp_err_t clone_ret = media_artwork_clone_exact_from_catalog_v2(
+                        &previous_v2.catalog, old_track_index, entry.artwork_build);
+                    if (clone_ret != ESP_OK) media_library_drop_artwork(&entry);
+                }
                 if (entry.artwork_build == nullptr) {
-                    out_of_memory = true;
-                    break;
+                    artwork_failed_count++;
+                    record_scan_issue(path, "旧封面补齐失败，按无封面处理");
+                } else {
+                    hydrated_artwork_clone_count++;
                 }
-                const esp_err_t clone_ret = media_artwork_clone_exact_from_catalog_v2(
-                    &previous_v2.catalog, old_track_index, entry.artwork_build);
-                if (clone_ret != ESP_OK) {
-                    media_artwork_build_release_v2(entry.artwork_build);
-                    heap_caps_free(entry.artwork_build);
-                    entry.artwork_build = nullptr;
-                    if (clone_ret == ESP_ERR_NO_MEM) {
-                        out_of_memory = true;
-                    } else {
-                        ESP_LOGE(TAG, "延迟补齐旧封面 locator 失败：%s ret=%s", path, esp_err_to_name(clone_ret));
-                        media_catalog_store_v2_release(&previous_v2);
-                        media_index_store_release(&previous_v1);
-                        media_library_reset_build_state(replace_runtime_catalog);
-                        return clone_ret;
-                    }
-                    break;
-                }
-                hydrated_artwork_clone_count++;
             }
         }
-    }
-    if (out_of_memory) {
-        ESP_LOGE(TAG, "增量变化后补齐旧 Catalog 中间对象时 PSRAM 不足");
-        media_catalog_store_v2_release(&previous_v2);
-        media_index_store_release(&previous_v1);
-        media_library_reset_build_state(replace_runtime_catalog);
-        return ESP_ERR_NO_MEM;
     }
     const uint32_t deferred_hydrate_ms =
         static_cast<uint32_t>((esp_timer_get_time() - deferred_hydrate_started_us) / 1000LL);
@@ -1949,6 +1927,23 @@ static esp_err_t media_library_scan_with_scratch(
                 }
             }
 
+            // Several independent malformed optional fields may coexist on
+            // one track. Test the cumulative filename-only record before
+            // discarding any actual song.
+            if (!repaired) {
+                media_library_drop_artwork(&entry);
+                media_library_drop_metadata(&entry);
+                entry.technical = {};
+                single_ret = media_library_validate_single_track(i);
+                if (single_ret == ESP_OK) {
+                    record_scan_issue(path, "多项附加数据异常，已保留文件名基础条目");
+                    repaired = true;
+                } else if (!media_library_is_track_catalog_error(single_ret)) {
+                    catalog_ret = single_ret;
+                    break;
+                }
+            }
+
             if (repaired) {
                 recovered_any_track = true;
                 i++;
@@ -2024,18 +2019,30 @@ static esp_err_t media_library_scan_with_scratch(
         const size_t index = prefix_bad - 1U;
         const char *path = g_path_pool + g_entries[index].path_offset;
 
-        // 先只丢弃这一首的可选元数据，标题回退文件名。
+        // Only test the failing prefix. A full-catalog failure can be due
+        // to a different later song, and must not cause this song to be removed.
         media_library_drop_metadata(&g_entries[index]);
         media_catalog_v2_release(&next_catalog);
         catalog_ret = media_catalog_v2_build_from_index_records(
-            g_entries, g_entry_count, g_path_pool, g_path_size, &next_catalog);
-        if (catalog_ret == ESP_OK) {
-            record_scan_issue(path, "该歌曲元数据无法通过整库校验，已降级为文件名条目");
-            ESP_LOGW(TAG, "整库校验失败，已仅降级问题曲目：%s", path);
-            break;
+            g_entries, prefix_bad, g_path_pool, g_path_size, &next_catalog);
+        if (media_library_is_track_catalog_error(catalog_ret)) {
+            media_library_drop_artwork(&g_entries[index]);
+            g_entries[index].technical = {};
+            media_catalog_v2_release(&next_catalog);
+            catalog_ret = media_catalog_v2_build_from_index_records(
+                g_entries, prefix_bad, g_path_pool, g_path_size, &next_catalog);
         }
+        if (catalog_ret == ESP_OK) {
+            record_scan_issue(path, "该歌曲附加数据无法通过整库校验，已保留基础条目");
+            media_catalog_v2_release(&next_catalog);
+            catalog_ret = media_catalog_v2_build_from_index_records(
+                g_entries, g_entry_count, g_path_pool, g_path_size, &next_catalog);
+            continue;
+        }
+        // A transient allocation/storage error is not evidence of a corrupt track.
+        if (!media_library_is_track_catalog_error(catalog_ret)) break;
 
-        // 元数据降级后仍失败，才把这一首从曲库中跳过。
+        // The failing prefix remains invalid even with all optional data removed.
         if (have_previous_v2) {
             const TrackRowV2 *old_track = nullptr;
             const MediaManifestRecordV2 *old_manifest = nullptr;
@@ -2071,6 +2078,46 @@ static esp_err_t media_library_scan_with_scratch(
             break;
         }
     }
+    // No later step needs the loaded cache bodies: commit only compares
+    // these three identity fields. Release both old snapshots before any
+    // low-memory recovery or write-back read/verify.
+    const auto previous_source = previous_v2.source;
+    const uint32_t previous_index_crc = previous_v2.index_crc32;
+    const uint32_t previous_manifest_crc = previous_v2.manifest_crc32;
+    media_catalog_store_v2_release(&previous_v2);
+    media_index_store_release(&previous_v1);
+    previous_v2.source = previous_source;
+    previous_v2.index_crc32 = previous_index_crc;
+    previous_v2.manifest_crc32 = previous_manifest_crc;
+
+    bool memory_reduced = false;
+    if (catalog_ret == ESP_ERR_NO_MEM) {
+        // The loaded cache may have been the only cause of the allocation
+        // failure. Retry the complete catalog first with all scanned data intact.
+        media_catalog_v2_release(&next_catalog);
+        catalog_ret = media_catalog_v2_build_from_index_records(
+            g_entries, g_entry_count, g_path_pool, g_path_size, &next_catalog);
+    }
+    if (catalog_ret == ESP_ERR_NO_MEM) {
+        // Keep paths, technical parameters and song titles; shed the largest
+        // optional locator/lyrics structures only when actual allocation fails.
+        memory_reduced = true;
+        for (size_t i = 0; i < g_entry_count; ++i) {
+            media_library_drop_artwork(&g_entries[i]);
+            media_library_drop_lyrics(g_entries[i].metadata_build);
+        }
+        record_scan_issue(MUSIC_ROOT, "Catalog 内存不足，已释放封面/歌词索引后重试");
+        media_catalog_v2_release(&next_catalog);
+        catalog_ret = media_catalog_v2_build_from_index_records(
+            g_entries, g_entry_count, g_path_pool, g_path_size, &next_catalog);
+    }
+    if (catalog_ret == ESP_ERR_NO_MEM) {
+        for (size_t i = 0; i < g_entry_count; ++i) media_library_drop_metadata(&g_entries[i]);
+        record_scan_issue(MUSIC_ROOT, "Catalog 内存仍不足，已释放附加标签并保留文件名");
+        media_catalog_v2_release(&next_catalog);
+        catalog_ret = media_catalog_v2_build_from_index_records(
+            g_entries, g_entry_count, g_path_pool, g_path_size, &next_catalog);
+    }
     const int64_t catalog_build_finished_us = esp_timer_get_time();
     if (catalog_ret != ESP_OK) {
         ESP_LOGE(TAG, "构建 MusicCatalogV2 失败：%s", esp_err_to_name(catalog_ret));
@@ -2080,22 +2127,40 @@ static esp_err_t media_library_scan_with_scratch(
         return catalog_ret;
     }
 
-    // Catalog/Manifest 是缓存：写盘失败不阻断本次内存曲库，但发布前必须通过 semantic validation。
+    // The final catalog owns copies of every string/locator. Only the sorted
+    // file signatures are needed for the manifest; release optional objects and
+    // the path pool before the write/verify transaction allocates another catalog.
+    for (size_t i = 0; i < g_entry_count; ++i) {
+        media_library_drop_metadata(&g_entries[i]);
+        media_library_drop_artwork(&g_entries[i]);
+    }
+    heap_caps_free(g_path_pool);
+    g_path_pool = nullptr;
+    g_path_size = g_path_capacity = 0U;
+
+    // Catalog/Manifest are caches. A memory-reduced recovery must not overwrite
+    // a richer valid cache, and the next ordinary boot should retry full indexing.
     uint32_t catalog_crc = 0;
     const int64_t catalog_commit_started_us = esp_timer_get_time();
-    const esp_err_t index_ret = media_catalog_store_v2_commit(
-        &next_catalog,
-        g_entries,
-        g_entry_count,
-        have_previous_v2 ? &previous_v2 : nullptr,
-        &catalog_crc
-    );
+    media_library_log_memory("before_commit", g_entry_count);
+    const esp_err_t index_ret = (basic_only || memory_reduced || cache_uncertain) ? ESP_OK :
+        media_catalog_store_v2_commit(
+            &next_catalog, g_entries, g_entry_count,
+            have_previous_v2 ? &previous_v2 : nullptr, &catalog_crc);
+    if (basic_only || memory_reduced || cache_uncertain) {
+        ESP_LOGW(TAG, "LIB_RECOVERY: 本次内存曲库可用，保留TF原索引");
+        if (cache_uncertain) record_scan_issue(MUSIC_ROOT, "旧索引暂时无法验证，已保留原索引");
+    }
     const int64_t catalog_commit_finished_us = esp_timer_get_time();
     if (index_ret != ESP_OK) {
         ESP_LOGW(TAG, "V2 Catalog 持久化失败，本次继续使用内存目录：%s", esp_err_to_name(index_ret));
+        record_scan_issue(MUSIC_ROOT, "索引写盘失败，当前内存曲库可用，下次启动重试");
     }
+    // Free the remaining signature array before groups are built at publication.
+    media_library_release_build_buffers();
 
     const uint32_t final_track_count = next_catalog.track_count;
+    media_library_log_memory("before_publish", final_track_count);
     const uint32_t final_string_bytes = next_catalog.pool.size;
     const uint32_t final_track_bytes = next_catalog.track_count * sizeof(TrackRowV2);
     const uint32_t final_artist_bytes = next_catalog.artist_count * sizeof(ArtistRowV2);
@@ -2177,34 +2242,104 @@ static esp_err_t media_library_scan_with_scratch(
     return ESP_OK;
 }
 
+static esp_err_t media_library_scan_attempt(
+    bool basic_only,
+    MediaLibraryChangeSummary *out_changes,
+    MediaLibraryScanEventCallback on_scan_event,
+    void *callback_context)
+{
+    if (out_changes != nullptr) *out_changes = {};
+    MediaLibraryScanScratch *scratch = static_cast<MediaLibraryScanScratch *>(
+        heap_caps_calloc(1, sizeof(MediaLibraryScanScratch), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    if (scratch == nullptr) {
+        ESP_LOGE(TAG, "创建扫描期 PSRAM scratch 失败");
+        return ESP_ERR_NO_MEM;
+    }
+    const esp_err_t ret = media_library_scan_with_scratch(
+        scratch, false, nullptr, out_changes, on_scan_event, callback_context, basic_only);
+    media_library_scan_scratch_release(scratch);
+    return ret;
+}
+
+static esp_err_t media_library_publish_cached_recovery(
+    MediaLibraryChangeSummary *out_changes, esp_err_t cause)
+{
+    MediaLibraryScanScratch *scratch = static_cast<MediaLibraryScanScratch *>(
+        heap_caps_calloc(1, sizeof(MediaLibraryScanScratch), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    if (scratch == nullptr) return ESP_ERR_NO_MEM;
+    esp_err_t ret = media_catalog_store_v2_load(&scratch->previous_v2);
+    if (ret == ESP_OK) {
+        const uint32_t count = scratch->previous_v2.catalog.track_count;
+        const uint32_t crc = scratch->previous_v2.index_crc32;
+        scratch->next_catalog = scratch->previous_v2.catalog;
+        scratch->previous_v2.catalog = {};
+        media_catalog_store_v2_release(&scratch->previous_v2);
+        ret = media_catalog_v2_publish(&scratch->next_catalog, crc);
+        if (ret == ESP_OK) {
+            g_ready = true;
+            if (out_changes != nullptr) {
+                *out_changes = {};
+                out_changes->had_previous_catalog = true;
+                out_changes->previous_count = count;
+                out_changes->current_count = count;
+                out_changes->issue_count = 1U;
+                snprintf(out_changes->first_issue_file, sizeof(out_changes->first_issue_file),
+                    "%s", MUSIC_ROOT);
+                snprintf(out_changes->first_issue_reason, sizeof(out_changes->first_issue_reason),
+                    "建库失败(%s)，已恢复校验通过的旧库", esp_err_to_name(cause));
+            }
+            ESP_LOGW(TAG, "LIB_RECOVERY: 旧库恢复成功 cause=%s tracks=%lu",
+                esp_err_to_name(cause), static_cast<unsigned long>(count));
+        }
+    }
+    media_library_scan_scratch_release(scratch);
+    return ret;
+}
+
+static bool media_library_recovery_allowed(esp_err_t error)
+{
+    return error == ESP_ERR_NO_MEM || error == ESP_ERR_TIMEOUT || error == ESP_FAIL ||
+        media_library_is_track_catalog_error(error);
+}
+
 esp_err_t media_library_scan(
     MediaLibraryChangeSummary *out_changes,
     MediaLibraryScanEventCallback on_scan_event,
     void *callback_context)
 {
     if (g_ready || media_catalog_v2_ready()) {
-        // 当前 Catalog View 使用“generation 未变化期间有效”的裸指针语义；
-        // 未实现运行期 lease/refcount 前禁止二次扫描替换正在使用的 Catalog。
-        ESP_LOGE(TAG, "音乐库已发布，本次启动禁止再次扫描替换运行时 Catalog");
+        // Runtime catalog views are borrowed pointers. Never replace these
+        // except through the separately quiesced reload transaction.
         return ESP_ERR_INVALID_STATE;
     }
-    if (!sdcard_is_mounted()) {
-        ESP_LOGE(TAG, "TF 卡尚未挂载，无法扫描音乐库");
-        return ESP_ERR_INVALID_STATE;
-    }
+    if (!sdcard_is_mounted()) return ESP_ERR_INVALID_STATE;
 
-    MediaLibraryScanScratch *scratch = static_cast<MediaLibraryScanScratch *>(
-        heap_caps_calloc(1, sizeof(MediaLibraryScanScratch), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)
-    );
-    if (scratch == nullptr) {
-        ESP_LOGE(TAG, "创建扫描期 PSRAM scratch 失败");
-        return ESP_ERR_NO_MEM;
-    }
+    esp_err_t ret = media_library_scan_attempt(false, out_changes, on_scan_event, callback_context);
+    if (ret == ESP_OK || !media_library_recovery_allowed(ret)) return ret;
 
-    const esp_err_t ret = media_library_scan_with_scratch(
-        scratch, false, nullptr, out_changes, on_scan_event, callback_context);
-    media_library_scan_scratch_release(scratch);
-    return ret;
+    // A transient card/lock error deserves one ordinary retry. A real memory
+    // failure instead goes directly to verified cache or a compact build.
+    if ((ret == ESP_ERR_TIMEOUT || ret == ESP_FAIL) && sdcard_is_mounted()) {
+        ESP_LOGW(TAG, "LIB_RECOVERY: 普通建库失败 %s，延时后完整重试一次", esp_err_to_name(ret));
+        vTaskDelay(pdMS_TO_TICKS(100));
+        ret = media_library_scan_attempt(false, out_changes, on_scan_event, callback_context);
+        if (ret == ESP_OK || !media_library_recovery_allowed(ret)) return ret;
+    }
+    if (!sdcard_is_mounted()) return ret;
+
+    const esp_err_t cache_ret = media_library_publish_cached_recovery(out_changes, ret);
+    if (cache_ret == ESP_OK) return ESP_OK;
+
+    ESP_LOGW(TAG, "LIB_RECOVERY: 完整建库失败 %s，旧库恢复失败 %s，尝试基础路径建库",
+        esp_err_to_name(ret), esp_err_to_name(cache_ret));
+    // This is a full directory walk (not a partial snapshot). It avoids all
+    // optional tag/cover/probe I/O and never persists over a possibly good index.
+    const esp_err_t basic_ret = media_library_scan_attempt(true, out_changes, on_scan_event, callback_context);
+    if (basic_ret != ESP_OK) {
+        media_library_log_memory("recovery_failed", g_entry_count);
+        ESP_LOGE(TAG, "LIB_RECOVERY: 基础建库仍失败 %s；不发布残缺目录", esp_err_to_name(basic_ret));
+    }
+    return basic_ret;
 }
 
 esp_err_t media_library_hot_reload_quiesced(

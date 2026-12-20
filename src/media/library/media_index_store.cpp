@@ -416,7 +416,7 @@ esp_err_t media_index_store_load(MediaIndexSnapshot *snapshot)
     }
     media_index_store_release(snapshot);
 
-    StorageSdLockGuard sd_lock;
+    StorageSdLockGuard sd_lock(pdMS_TO_TICKS(5000));
     if (!sd_lock.locked()) {
         return ESP_ERR_TIMEOUT;
     }
@@ -562,7 +562,7 @@ esp_err_t media_index_store_commit(
     );
 
     // CRC/去重计算不占用 SD 锁；只有真正文件系统事务进入全局串行通道。
-    StorageSdLockGuard sd_lock;
+    StorageSdLockGuard sd_lock(pdMS_TO_TICKS(5000));
     if (!sd_lock.locked()) {
         return ESP_ERR_TIMEOUT;
     }
