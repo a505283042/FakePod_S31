@@ -144,6 +144,7 @@ static lv_obj_t *g_detail_values[16] = {};
 static SettingsPage g_pending_page = SettingsPage::Main;
 static bool g_audio_mode_switching = false;
 static lv_obj_t *g_line_direct_value = nullptr;
+static lv_obj_t *g_output_mode_menu = nullptr;
 static bool g_direct_armed = false;
 static uint32_t g_direct_arm_tick = 0;
 static lv_obj_t *g_brightness_card = nullptr;
@@ -278,6 +279,7 @@ static void clear_detail_value_refs()
 {
     for (lv_obj_t *&label : g_detail_values) label = nullptr;
     g_line_direct_value = nullptr;
+    g_output_mode_menu = nullptr;
     g_direct_armed = false;
     g_detail_host = nullptr;
     g_brightness_card = nullptr;
@@ -425,8 +427,8 @@ static void detail_prepare(SettingsPage page)
 
 static void settings_update_vertical_adjust_channel()
 {
-    const bool enable = g_brightness_adjust_armed ||
-        (g_page != SettingsPage::Main && g_detail_scroll_max_y > 0);
+    const bool enable = g_output_mode_menu == nullptr && (g_brightness_adjust_armed ||
+        (g_page != SettingsPage::Main && g_detail_scroll_max_y > 0));
     gesture_router_set_vertical_adjust_enabled(enable);
     gesture_router_set_vertical_adjust_edges_reserved(enable);
     if (!enable) {
@@ -910,14 +912,6 @@ static void apply_sound_mode(DeviceAudioOutputMode requested)
     lv_async_call(show_page_async, nullptr);
 }
 
-static void sound_mode_click_cb(lv_event_t *event)
-{
-    if (!click_is_valid(event) || g_audio_mode_switching) return;
-    const uintptr_t raw = reinterpret_cast<uintptr_t>(lv_event_get_user_data(event));
-    if (raw > static_cast<uintptr_t>(DeviceAudioOutputMode::MediumHeadphones)) return;
-    apply_sound_mode(static_cast<DeviceAudioOutputMode>(raw));
-}
-
 static void filter_click_cb(lv_event_t *event)
 {
     if (!click_is_valid(event) || g_audio_mode_switching) return;
@@ -978,38 +972,151 @@ static void line_direct_click_cb(lv_event_t *event)
     apply_sound_mode(DeviceAudioOutputMode::LineDirect);
 }
 
-static DeviceAudioOutputMode next_audio_output_mode(DeviceAudioOutputMode current)
+// Each option is an explicit hardware profile, never a step in a cycle.
+// 0dB line-direct remains accessible only through its separate confirmation.
+struct OutputModeChoice {
+    DeviceAudioOutputMode mode;
+    const char *name;
+    const char *detail;
+};
+static constexpr OutputModeChoice kOutputModeChoices[] = {
+    {DeviceAudioOutputMode::NormalHeadphones, "耳机(低)", "0.50 Vrms"},
+    {DeviceAudioOutputMode::MediumHeadphones, "耳机(中)", "1.00 Vrms"},
+    {DeviceAudioOutputMode::HighImpedanceHeadphones, "耳机(高)", "1.41 Vrms"},
+    {DeviceAudioOutputMode::LineOut, "线路输出", "1.73 Vrms"},
+};
+
+static const char *output_mode_short_name(DeviceAudioOutputMode mode)
 {
-    switch (current) {
-        case DeviceAudioOutputMode::NormalHeadphones:
-            return DeviceAudioOutputMode::MediumHeadphones;
-        case DeviceAudioOutputMode::MediumHeadphones:
-            return DeviceAudioOutputMode::HighImpedanceHeadphones;
-        case DeviceAudioOutputMode::LineDirect:
-            return DeviceAudioOutputMode::LineOut;
-        case DeviceAudioOutputMode::HighImpedanceHeadphones:
-            return DeviceAudioOutputMode::LineOut;
-        case DeviceAudioOutputMode::LineOut:
-        default:
-            return DeviceAudioOutputMode::NormalHeadphones;
+    if (mode == DeviceAudioOutputMode::LineDirect) return "线路直通";
+    for (const auto &choice : kOutputModeChoices) {
+        if (choice.mode == mode) return choice.name;
     }
+    return kOutputModeChoices[0].name;
+}
+
+static void close_output_mode_menu()
+{
+    if (g_output_mode_menu == nullptr) return;
+    lv_obj_t *menu = g_output_mode_menu;
+    g_output_mode_menu = nullptr;
+    lv_obj_delete(menu);
+    settings_update_vertical_adjust_channel();
+}
+
+static void output_mode_menu_cancel_cb(lv_event_t *event)
+{
+    if (!click_is_valid(event) || lv_event_get_target(event) != g_output_mode_menu) return;
+    close_output_mode_menu();
+}
+
+static void output_mode_choice_click_cb(lv_event_t *event)
+{
+    if (!click_is_valid(event) || g_audio_mode_switching || g_output_mode_menu == nullptr ||
+        g_page != SettingsPage::System) return;
+    const uintptr_t index = reinterpret_cast<uintptr_t>(lv_event_get_user_data(event));
+    if (index >= sizeof(kOutputModeChoices) / sizeof(kOutputModeChoices[0])) return;
+    const DeviceAudioOutputMode requested = kOutputModeChoices[index].mode;
+    close_output_mode_menu();
+    // Existing output transaction handles mute / DAC change / NVS rollback.
+    apply_sound_mode(requested);
+}
+
+static void sound_mode_click_cb(lv_event_t *event)
+{
+    if (!click_is_valid(event) || g_audio_mode_switching || g_output_mode_menu != nullptr ||
+        g_page != SettingsPage::System || g_content == nullptr) return;
+    DeviceSettingsSnapshot settings = {};
+    if (!device_settings_get_snapshot(&settings)) return;
+    // Opening or dismissing the selector must not change the DAC profile.
+    brightness_disarm();
+    g_direct_armed = false;
+    if (g_line_direct_value != nullptr) {
+        lv_label_set_text(g_line_direct_value,
+            settings.audio_output_mode == DeviceAudioOutputMode::LineDirect ? "退出0dB" :
+            settings.audio_output_mode == DeviceAudioOutputMode::LineOut ? "确认开启" : "先选线路可调");
+    }
+    g_output_mode_menu = lv_obj_create(g_content);
+    if (g_output_mode_menu == nullptr) return;
+    ui_common_lock_object(g_output_mode_menu);
+    lv_obj_set_size(g_output_mode_menu, kContentWidth, kContentHeight);
+    lv_obj_set_pos(g_output_mode_menu, 0, 0);
+    lv_obj_set_style_radius(g_output_mode_menu, 0, 0);
+    lv_obj_set_style_border_width(g_output_mode_menu, 0, 0);
+    lv_obj_set_style_pad_all(g_output_mode_menu, 0, 0);
+    lv_obj_set_style_bg_opa(g_output_mode_menu, LV_OPA_TRANSP, 0);
+    lv_obj_remove_flag(g_output_mode_menu, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(g_output_mode_menu, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_event_cb(g_output_mode_menu, output_mode_menu_cancel_cb, LV_EVENT_CLICKED, nullptr);
+
+    constexpr int16_t menu_width = 290;
+    constexpr int16_t option_height = 58;
+    constexpr int16_t menu_pad = 6;
+    constexpr int16_t menu_height = 4 * option_height + 2 * menu_pad;
+    // Align the popover with the right side of the output row, directly below it.
+    int32_t menu_y = kDetailRowHeight + 4 - g_detail_scroll_y;
+    if (menu_y < 4) menu_y = 4;
+    if (menu_y + menu_height > kContentHeight) menu_y = kContentHeight - menu_height;
+    lv_obj_t *panel = lv_obj_create(g_output_mode_menu);
+    if (panel == nullptr) { close_output_mode_menu(); return; }
+    ui_common_lock_object(panel);
+    lv_obj_set_size(panel, menu_width, menu_height);
+    lv_obj_set_pos(panel, kContentWidth - menu_width, menu_y);
+    lv_obj_set_style_radius(panel, 14, 0);
+    lv_obj_set_style_border_width(panel, 1, 0);
+    lv_obj_set_style_border_color(panel, lv_color_hex(kRowBorderRgb), 0);
+    lv_obj_set_style_pad_all(panel, 0, 0);
+    lv_obj_set_style_bg_color(panel, lv_color_hex(kBgRgb), 0);
+    lv_obj_set_style_bg_opa(panel, LV_OPA_COVER, 0);
+    lv_obj_remove_flag(panel, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(panel, LV_OBJ_FLAG_CLICKABLE);
+    for (size_t i = 0; i < sizeof(kOutputModeChoices) / sizeof(kOutputModeChoices[0]); ++i) {
+        const auto &choice = kOutputModeChoices[i];
+        const bool selected = settings.audio_output_mode == choice.mode ||
+            (settings.audio_output_mode == DeviceAudioOutputMode::LineDirect &&
+             choice.mode == DeviceAudioOutputMode::LineOut);
+        lv_obj_t *row = lv_obj_create(panel);
+        if (row == nullptr) { close_output_mode_menu(); return; }
+        ui_common_lock_object(row);
+        lv_obj_set_size(row, menu_width - 2 * menu_pad, option_height - 4);
+        lv_obj_set_pos(row, menu_pad, menu_pad + static_cast<int16_t>(i) * option_height);
+        lv_obj_set_style_radius(row, 10, 0);
+        lv_obj_set_style_border_width(row, 0, 0);
+        lv_obj_set_style_pad_all(row, 0, 0);
+        lv_obj_set_style_bg_color(row, lv_color_hex(kRowRgb), 0);
+        lv_obj_set_style_bg_opa(row, LV_OPA_COVER, 0);
+        lv_obj_remove_flag(row, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_add_flag(row, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_add_event_cb(row, output_mode_choice_click_cb, LV_EVENT_CLICKED,
+            reinterpret_cast<void *>(static_cast<uintptr_t>(i)));
+        lv_obj_t *name = make_label(row, choice.name, selected ? kAccentRgb : kHeaderRgb);
+        lv_obj_t *detail = make_label(row, choice.detail, selected ? kAccentRgb : kValueRgb,
+            LV_TEXT_ALIGN_RIGHT);
+        if (name == nullptr || detail == nullptr) { close_output_mode_menu(); return; }
+        lv_obj_align(name, LV_ALIGN_LEFT_MID, 12, 0);
+        lv_obj_align(detail, LV_ALIGN_RIGHT_MID, -12, 0);
+    }
+    settings_update_vertical_adjust_channel();
+    lv_obj_move_foreground(g_output_mode_menu);
 }
 
 static void create_audio_output_control(const DeviceSettingsSnapshot &settings)
 {
-    const DeviceAudioOutputMode next = next_audio_output_mode(settings.audio_output_mode);
+    char value[48] = {};
+    snprintf(value, sizeof(value), "%s %s", output_mode_short_name(settings.audio_output_mode), LV_SYMBOL_DOWN);
     lv_obj_t *value_label = create_row(
         detail_parent(),
         detail_row_y(0),
         kDetailRowHeight,
         "输出模式",
-        device_settings_audio_output_mode_name(settings.audio_output_mode),
+        value,
         SettingsDetailIcon::AudioOutput,
         true,
         sound_mode_click_cb,
-        reinterpret_cast<void *>(static_cast<uintptr_t>(next)));
+        nullptr);
     g_detail_values[0] = value_label;
     if (value_label != nullptr) {
+        lv_obj_set_width(value_label, 185);
         lv_obj_set_style_text_color(value_label, lv_color_hex(kAccentRgb), 0);
     }
 }
@@ -1100,7 +1207,7 @@ static void aod_enabled_click_cb(lv_event_t *event)
 {
     if (!click_is_valid(event) || g_page != SettingsPage::System) return;
     DeviceSettingsSnapshot settings = {};
-    if (!device_settings_get_snapshot(&settings)) return;
+    if (!device_settings_get_snapshot(&settings) || settings.auto_screen_off_seconds == 0U) return;
 
     const bool next = !settings.aod_enabled;
     const esp_err_t ret = device_settings_set_aod_enabled(next);
@@ -2975,12 +3082,15 @@ static void create_system_page(const DeviceSettingsSnapshot &settings)
         screen_off_name(settings.auto_screen_off_seconds),
         SettingsDetailIcon::ScreenOff,
         auto_screen_off_click_cb);
-    add_clickable_detail_row(
-        3,
-        "息屏显示",
-        settings.aod_enabled ? "开" : "关",
-        SettingsDetailIcon::Aod,
-        aod_enabled_click_cb);
+    // "Never" has no automatic screen-off event. Preserve the stored AOD
+    // preference, but make the setting inactive until a timeout is selected.
+    if (settings.auto_screen_off_seconds == 0U) {
+        add_detail_row(3, "息屏显示", settings.aod_enabled ? "开" : "关",
+            SettingsDetailIcon::Aod, false);
+    } else {
+        add_clickable_detail_row(3, "息屏显示", settings.aod_enabled ? "开" : "关",
+            SettingsDetailIcon::Aod, aod_enabled_click_cb);
+    }
     add_clickable_detail_row(
         4,
         "睡眠关机",
@@ -3053,6 +3163,7 @@ static void show_page(SettingsPage page)
 {
     if (g_content == nullptr || g_header_title == nullptr) return;
     app_launcher_overlay_hide();
+    close_output_mode_menu();
     brightness_disarm();
     lv_obj_clean(g_content);
     clear_detail_value_refs();
@@ -3102,6 +3213,10 @@ static void return_music_async(void *user_data)
 static void back_click_cb(lv_event_t *event)
 {
     if (!click_is_valid(event)) return;
+    if (g_output_mode_menu != nullptr) {
+        close_output_mode_menu();
+        return;
+    }
     if (g_page != SettingsPage::Main) {
         show_page(parent_page(g_page));
         return;
@@ -3113,6 +3228,13 @@ static void gesture_timer_cb(lv_timer_t *timer)
 {
     (void)timer;
     if (g_root == nullptr || app_manager_foreground() != AppId::Settings) return;
+    if (g_output_mode_menu != nullptr) {
+        UiGestureAction action = UiGestureAction::None;
+        if (gesture_router_take_action(&action) && action == UiGestureAction::SwipeRight) {
+            close_output_mode_menu();
+        }
+        return;
+    }
 
     // 与播放器Overlay音量一致：选中亮度项后，任意位置的纵向拖动拥有最高优先级。
     if (brightness_gesture_update()) {
@@ -3456,6 +3578,7 @@ static esp_err_t settings_leave(AppRunState next_state)
     music_player_commit_on_exit();
     electronic_flow_commit_on_exit();
     brightness_commit_on_exit();
+    close_output_mode_menu();
     if (g_timer != nullptr) lv_timer_pause(g_timer);
     if (g_refresh_timer != nullptr) lv_timer_pause(g_refresh_timer);
     gesture_router_set_vertical_adjust_enabled(false);
