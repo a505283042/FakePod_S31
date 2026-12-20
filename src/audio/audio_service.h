@@ -254,6 +254,7 @@ bool audio_service_set_volume(uint8_t percent, bool wait = false);
 // 若当前未播放，仅更新下一次输出使用的档位。
 bool audio_service_set_output_mode(AudioOutputMode mode, bool wait = true);
 bool audio_service_set_pcm_filter(uint8_t filter, bool wait = true);
+bool audio_service_set_dac_pll_auto(bool enabled, bool wait = true);
 bool audio_service_set_mute(bool mute, bool wait = false);
 
 // 当前播放世代。播放新曲或停止时递增，用于后续取消过期异步操作。

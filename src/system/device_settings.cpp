@@ -286,6 +286,9 @@ esp_err_t device_settings_init()
     if (nvs_get_u8(handle, "pcmflt", &u8) == ESP_OK && u8 < reference_dac::filter_count) {
         g_settings.pcm_filter = u8;
     }
+    if (nvs_get_u8(handle, "dacpll", &u8) == ESP_OK && u8 <= 1U) {
+        g_settings.dac_pll_auto = u8 != 0U;
+    }
     if (nvs_get_u8(handle, "audioout", &u8) == ESP_OK && audio_output_mode_valid(u8)) {
         g_settings.audio_output_mode = u8 == static_cast<uint8_t>(DeviceAudioOutputMode::LineDirect)
             ? DeviceAudioOutputMode::LineOut : static_cast<DeviceAudioOutputMode>(u8);
@@ -551,6 +554,16 @@ esp_err_t device_settings_set_pcm_filter(uint8_t filter)
     const esp_err_t ret = commit_u8("pcmflt", filter);
     if (ret != ESP_OK) g_settings.pcm_filter = previous;
     log_commit_failure("pcmflt", ret);
+    return ret;
+}
+
+esp_err_t device_settings_set_dac_pll_auto(bool enabled)
+{
+    const bool previous = g_settings.dac_pll_auto;
+    g_settings.dac_pll_auto = enabled;
+    const esp_err_t ret = commit_u8("dacpll", enabled ? 1U : 0U);
+    if (ret != ESP_OK) g_settings.dac_pll_auto = previous;
+    log_commit_failure("dacpll", ret);
     return ret;
 }
 

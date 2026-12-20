@@ -74,3 +74,18 @@ g++ -std=c++11 -Wall -Wextra -Werror -fsanitize=undefined tools/diagnostics/test
 - 真实音频错误（无法读取音频、无法安全定位首帧、音频格式不支持、必要音频缓冲/I2S 分配或硬件故障）不伪装成功。只隔离可选显示/元数据失败，不改变 DAC 配置或采样值。
 
 主机模拟验证：全部头大小（42B、100000B、256KiB、900000B、16MiB）走同一合成头和真实音频偏移；seektable 保留；解码不支持、必要内存不足、超时、描述符错误直接返回；封面 200/400/800ms 三次退避后进入默认终态。尚未在真实 S31 SDK 构建或实机测试。建议原问题 TF 卡曲目（含大封面）及无封面、小封面、损坏封面、连续切曲/SEEK，观察 `FLAC_LOCAL_OPEN`、`ARTWORK_DEFAULT` 与 I2S 日志。
+
+## DAC 时钟 A/B 实验（Direct / PLL 自动）
+
+设置 → 系统 → DAC时钟。NVS 键 `dacpll`（0=Direct 默认，1=PLL自动）；旧 NVS 缺键保持原模式，首次恢复在 AudioTask 启动后、播放器恢复之前。Direct 与“直通0dB”是两个完全独立的设置。
+
+| PCM采样率 | Direct | PLL自动 |
+|---|---|---|
+| 32 / 48 / 96 / 192kHz | 24.576MHz XTAL | 24.576MHz XTAL |
+| 44.1 / 88.2 / 176.4kHz | 24.576MHz XTAL | 22.5792MHz PLL |
+
+参考 Cirrus Logic CS43131 DS1155F2（2022-12-16）Table 4-4，24.576MHz XTAL → 22.5792MHz，PREDIV=8 (0x03)、DIV_INT=0x49、DIV_FRAC=0x800000、OUT_DIV=0x0A、MODE=1、CAL_RATIO=118；按 §§4.7.2, 5.1, 7.2, 7.6 配置、清 sticky/unmask、启动、读取 PLL_READY/ERROR 后选择 System Clocking 0x05。失败先切回 RCO、停止 PLL/掉电，再验证 Direct 0x00；PLL已锁定但 ASP 时序校验失败且完整关停成功时，最多重试一次 Direct。掉电必须先离开 PLL、关闭 PLL，最后关闭 XTAL。不改变晶振偏置、I2S 采样率/slot/DMA、DAC 滤波、输出增益或 PCM 音量算法。官方 PDF：https://jp.cirrus.com/docs/ds/cs43131-datasheet.pdf
+
+切换由 AudioTask 串行执行。播放中本地/NAS 与蓝牙接收可在需要改变实际时钟时复用既有防爆音关停/启动，只重建输出硬件，不重开音乐 decoder 或重设进度；暂停状态保持暂停，起播短暂静音属于预期。蓝牙接收切换后按已有策略裁剪滞留 PCM。48kHz 系列实际时钟相同，不重建硬件。Video/NSF 临时音源不打断，偏好在下一次硬件启动生效；UI 标记待切。锁定/ASP 回退仍保留用户偏好，下次起播重新尝试，UI 标记回退，串口 `DAC_CLOCK` 记录真实 MCLK 和选择。模式切换启动失败时尝试恢复旧设置；如果核心 DAC/I2S 硬件本身无法恢复则保留原错误处理，不伪报播放成功。
+
+主机模拟测试：`python3 tools/diagnostics/test_dac_clock_mode.py`（g++/C++11/UBSan，抽取真实驱动与 AudioTask handler，模拟寄存器、硬件调用）；覆盖 7 种采样率、PLL 控制参数、锁定错误/超时/配置错误 Direct 回退、unsafe power 拒绝、关闭顺序、播放/暂停/空闲、视频延后、蓝牙接收及一次回滚。未进行真实 ESP-IDF/S31 完整编译或真机测试。实机从低增益低音量开始，核对 44.1 / 88.2 / 176.4kHz，48 / 96 / 192kHz，连续切换/暂停/SEEK/跨采样率切曲/重启，并另外测试锁定失败 fallback。96kHz《渡口》两种模式的 DAC MCLK 相同，试听应使用 44.1 或 88.2kHz 的相同源文件。

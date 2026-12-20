@@ -77,6 +77,10 @@ struct AudioStateSnapshot
     uint8_t volume_percent = 35;
     bool wired_line_direct = false;
     bool user_muted = false;
+    bool dac_pll_auto = false; // preference, not actual clock source
+    bool dac_pll_fallback = false;
+    bool dac_clock_pending = false;
+    uint32_t dac_mclk_hz = 0U; // 0 means no active wired DAC
 };
 
 // R.36.2.2：偶发音频停止的持久 RAM 快照。

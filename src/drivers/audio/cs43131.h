@@ -21,7 +21,10 @@ esp_err_t cs43131_write_reg(uint32_t address, uint8_t value);
 
 // 正式 PCM 播放接口：配置板载 24.576MHz XTAL 与 ASP。
 // 当前 Rate Profile 覆盖 44.1~192kHz；I2S 使用 32bit slot，CS43131 为 Slave。
-esp_err_t cs43131_prepare_pcm_playback_32bit(uint32_t sample_rate_hz);
+esp_err_t cs43131_prepare_pcm_playback_32bit(uint32_t sample_rate_hz, bool pll_auto = false);
+// AudioTask-only status: requested PLL can safely fall back to direct XTAL.
+bool cs43131_is_pll_active();
+bool cs43131_is_pll_fallback();
 
 // 只启动 ASP 数字输入路径，耳放保持关闭。
 esp_err_t cs43131_enable_asp_input();

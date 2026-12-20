@@ -10,6 +10,7 @@
 #include "i2c_bus.h"
 #include "app_diag_config.h"
 #include "../../audio/audio_rate_profile.h"
+#include "../../audio/dac_clock_policy.h"
 
 static const char *TAG = "DAC";
 
@@ -23,6 +24,8 @@ static bool g_ready = false;
 static uint8_t g_revision = 0;
 static uint8_t g_subrevision = 0;
 static uint8_t g_i2c_address = 0;
+static bool g_pll_active = false;
+static bool g_pll_fallback = false;
 
 static constexpr uint32_t REG_DEVICE_ID_AB = 0x010000;
 static constexpr uint32_t REG_DEVICE_ID_CD = 0x010001;
@@ -32,6 +35,9 @@ static constexpr uint32_t REG_SUBREVISION_ID = 0x010005;
 static constexpr uint32_t REG_SYSTEM_CLOCKING = 0x010006;
 static constexpr uint32_t REG_POWER_DOWN = 0x020000;
 static constexpr uint32_t REG_CRYSTAL_SETTING = 0x020052;
+static constexpr uint32_t REG_PLL_START = 0x030001;
+static constexpr uint32_t REG_PLL_CAL_RATIO = 0x03000A;
+static constexpr uint32_t REG_PLL_MODE = 0x03001B;
 static constexpr uint32_t REG_ASP_SAMPLE_RATE = 0x01000B;
 static constexpr uint32_t REG_ASP_SAMPLE_BITS = 0x01000C;
 static constexpr uint32_t REG_ASP_N_LSB = 0x040010;
@@ -302,7 +308,82 @@ esp_err_t cs43131_init()
     return ESP_OK;
 }
 
-esp_err_t cs43131_prepare_pcm_playback_32bit(uint32_t sample_rate_hz)
+// DS1155F2 sections 4.7.2 and 5.1: program PLL with RCO selected,
+// XTAL stable, ASP and HP off. Never select the PLL until READY is seen.
+static esp_err_t cs43131_start_pll_22m5792()
+{
+    esp_err_t ret = cs43131_write_reg(REG_SYSTEM_CLOCKING, 0x06);
+    if (ret != ESP_OK) return ret;
+    vTaskDelay(pdMS_TO_TICKS(1));
+    uint8_t power = 0;
+    ret = cs43131_read_reg(REG_POWER_DOWN, &power);
+    if (ret != ESP_OK) return ret;
+    if ((power & 0x50U) != 0x50U || (power & 0x08U) != 0U) return ESP_ERR_INVALID_STATE;
+    ret = cs43131_write_reg(REG_POWER_DOWN, power & ~dac_clock::pdn_pll_bit);
+    if (ret != ESP_OK) return ret;
+    ret = cs43131_write_reg(REG_PLL_START, 0x00);
+    if (ret != ESP_OK) return ret;
+    for (const auto &setting : dac_clock::pll_dividers) {
+        ret = cs43131_write_reg(setting.address, setting.value);
+        if (ret != ESP_OK) return ret;
+    }
+    uint8_t mode = 0;
+    ret = cs43131_read_reg(REG_PLL_MODE, &mode);
+    if (ret == ESP_OK) ret = cs43131_write_reg(REG_PLL_MODE, mode | dac_clock::pll_mode_bit);
+    if (ret == ESP_OK) ret = cs43131_write_reg(REG_PLL_CAL_RATIO, dac_clock::pll_cal_ratio);
+    if (ret != ESP_OK) return ret;
+    uint8_t status = 0, mask = 0;
+    ret = cs43131_read_reg(REG_INTERRUPT_STATUS_1, &status);
+    if (ret == ESP_OK) ret = cs43131_read_reg(REG_INTERRUPT_MASK_1, &mask);
+    if (ret == ESP_OK) ret = cs43131_write_reg(REG_INTERRUPT_MASK_1,
+        mask & ~(dac_clock::pll_ready_bit | dac_clock::pll_error_bit));
+    if (ret == ESP_OK) ret = cs43131_write_reg(REG_PLL_START, 0x01);
+    if (ret != ESP_OK) return ret;
+    // Datasheet maximum typical-conditions lock time 1 ms; bounded 20 polls.
+    for (int i = 0; i < 20; ++i) {
+        vTaskDelay(pdMS_TO_TICKS(1) > 0 ? pdMS_TO_TICKS(1) : 1);
+        ret = cs43131_read_reg(REG_INTERRUPT_STATUS_1, &status);
+        if (ret != ESP_OK) return ret;
+        if (status & dac_clock::pll_error_bit) return ESP_FAIL;
+        if (status & dac_clock::pll_ready_bit) {
+            ret = cs43131_write_reg(REG_SYSTEM_CLOCKING, dac_clock::pll_clock_select);
+            if (ret == ESP_OK) ret = verify_reg(REG_SYSTEM_CLOCKING, dac_clock::pll_clock_select);
+            if (ret == ESP_OK) {
+                vTaskDelay(pdMS_TO_TICKS(1) > 0 ? pdMS_TO_TICKS(1) : 1);
+                g_pll_active = true;
+            }
+            return ret;
+        }
+    }
+    return ESP_ERR_TIMEOUT;
+}
+
+// Caller has already switched off HP/ASP. Move away from PLL before
+// stopping it; XTAL must remain powered for direct recovery.
+static esp_err_t cs43131_stop_pll_to_rco()
+{
+    esp_err_t ret = cs43131_write_reg(REG_SYSTEM_CLOCKING, 0x06);
+    if (ret == ESP_OK) ret = verify_reg(REG_SYSTEM_CLOCKING, 0x06);
+    if (ret != ESP_OK) return ret;
+    vTaskDelay(pdMS_TO_TICKS(1) > 0 ? pdMS_TO_TICKS(1) : 1);
+    ret = cs43131_write_reg(REG_PLL_START, 0x00);
+    uint8_t power = 0;
+    if (ret == ESP_OK) ret = cs43131_read_reg(REG_POWER_DOWN, &power);
+    if (ret == ESP_OK) ret = cs43131_write_reg(REG_POWER_DOWN, power | dac_clock::pdn_pll_bit);
+    if (ret == ESP_OK) {
+        uint8_t mask = 0;
+        ret = cs43131_read_reg(REG_INTERRUPT_MASK_1, &mask);
+        if (ret == ESP_OK) ret = cs43131_write_reg(REG_INTERRUPT_MASK_1,
+            mask | dac_clock::pll_ready_bit | dac_clock::pll_error_bit);
+    }
+    if (ret == ESP_OK) g_pll_active = false;
+    return ret;
+}
+
+bool cs43131_is_pll_active() { return g_pll_active; }
+bool cs43131_is_pll_fallback() { return g_pll_fallback; }
+
+esp_err_t cs43131_prepare_pcm_playback_32bit(uint32_t sample_rate_hz, bool pll_auto)
 {
     if (!g_ready || g_device == nullptr) {
         return ESP_ERR_INVALID_STATE;
@@ -358,6 +439,11 @@ esp_err_t cs43131_prepare_pcm_playback_32bit(uint32_t sample_rate_hz)
         return ret;
     }
 
+    // Do not reconfigure clocks if a prior shutdown left HP or ASP running.
+    if ((power & 0x50U) != 0x50U) {
+        ESP_LOGE(TAG, "DAC_CLOCK: unsafe prepare POWER_DOWN=0x%02X", power);
+        return ESP_ERR_INVALID_STATE;
+    }
     // 只启动 XTAL，耳放和 ASP 仍保持关闭。复位值 0xFE 清除 PDN_XTAL 后应为 0xF6。
     power &= 0xF6;
     ret = cs43131_write_reg(REG_POWER_DOWN, power);
@@ -405,22 +491,45 @@ esp_err_t cs43131_prepare_pcm_playback_32bit(uint32_t sample_rate_hz)
         return ESP_ERR_TIMEOUT;
     }
 
-    // 选择 Direct MCLK/XTAL，内部 MCLK 设为 24.576MHz。
-    ret = cs43131_write_reg(REG_SYSTEM_CLOCKING, 0x00);
-    if (ret != ESP_OK) {
-        ESP_LOGE(TAG, "切换到 24.576MHz 直接时钟失败：%s", esp_err_to_name(ret));
-        return ret;
+    g_pll_fallback = false;
+    g_pll_active = false;
+    // Recover a powered PLL left by a previous unsuccessful shutdown.
+    if ((power & dac_clock::pdn_pll_bit) == 0U) {
+        ret = cs43131_stop_pll_to_rco();
+        if (ret != ESP_OK) return ret;
     }
-    vTaskDelay(pdMS_TO_TICKS(1));
+    if (dac_clock::uses_pll(pll_auto, sample_rate_hz)) {
+        ret = cs43131_start_pll_22m5792();
+        if (ret != ESP_OK) {
+            ESP_LOGW(TAG, "DAC_CLOCK: PLL启动失败 %s；尝试恢复Direct", esp_err_to_name(ret));
+            const esp_err_t cleanup = cs43131_stop_pll_to_rco();
+            if (cleanup != ESP_OK) return cleanup;
+            g_pll_fallback = true;
+        }
+    }
+    if (!g_pll_active) {
+        // 原始 Direct MCLK/XTAL 24.576 MHz path.
+        ret = cs43131_write_reg(REG_SYSTEM_CLOCKING, 0x00);
+        if (ret == ESP_OK && g_pll_fallback) ret = verify_reg(REG_SYSTEM_CLOCKING, 0x00);
+        if (ret != ESP_OK) {
+            ESP_LOGE(TAG, "切换到 24.576MHz 直接时钟失败：%s", esp_err_to_name(ret));
+            return ret;
+        }
+        vTaskDelay(pdMS_TO_TICKS(1));
+    }
+    ESP_LOGI(TAG, "DAC_CLOCK: rate=%lu requested=%s actual=%s mclk=%lu fallback=%u",
+        (unsigned long)sample_rate_hz, pll_auto ? "PLL_AUTO" : "DIRECT",
+        g_pll_active ? "PLL" : "DIRECT",
+        (unsigned long)(g_pll_active ? dac_clock::pll_hz : dac_clock::direct_hz),
+        (unsigned)g_pll_fallback);
 
     struct RegValue {
         uint32_t reg;
         uint8_t value;
     };
 
-    // 32~192kHz Rate Profile 都使用板载 24.576MHz XTAL 作为内部 MCLK。
-    // 数据手册明确说明除 384kHz Master Mode 外，其余采样率可使用 22.5792 或 24.576MHz MCLK_INT。
-    // CS43131 保持 Slave，BCLK/LRCK 由 ESP32-S3 产生。
+    // ASP remains a slave and uses the actual native sample rate in both modes.
+    // Direct XTAL is permitted for both families (DS1155F2 section 7.1.7).
     const uint8_t sample_rate_reg = rate_profile.cs43131_asp_sprate;
     const RegValue config[] = {
         {REG_ASP_SAMPLE_RATE, sample_rate_reg},
@@ -817,6 +926,15 @@ esp_err_t cs43131_finish_pcm_playback()
     }
     vTaskDelay(pdMS_TO_TICKS(1));
 
+    // PLL must stop before its XTAL reference is powered off.
+    if ((power & dac_clock::pdn_pll_bit) == 0U || g_pll_active) {
+        ret = cs43131_stop_pll_to_rco();
+        if (ret != ESP_OK) return ret;
+        ret = cs43131_read_reg(REG_POWER_DOWN, &power);
+        if (ret != ESP_OK) return ret;
+    }
+    g_pll_active = false;
+    g_pll_fallback = false;
     // 最后关闭 XTAL，恢复控制口验证阶段的低功耗安全状态。
     power |= 0x08;
     ret = cs43131_write_reg(REG_POWER_DOWN, power);

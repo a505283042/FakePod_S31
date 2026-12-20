@@ -21,6 +21,7 @@
 #include "audio_decode_workspace.h"
 #include "audio_playback_clock.h"
 #include "audio_rate_profile.h"
+#include "dac_clock_policy.h"
 #include "audio_spectrum_snapshot.h"
 #include "nsf_synth.h"
 #include "sources/avi_mp3_audio_source.h"
@@ -140,7 +141,8 @@ enum class AudioCommandType : uint8_t
     NsfResume,
     NsfSetTrack,
     NsfStop,
-    BluetoothSinkEnable
+    BluetoothSinkEnable,
+    SetDacPllAuto
 };
 
 struct AudioRequest
@@ -155,6 +157,7 @@ struct AudioRequest
     MediaTechnicalInfo technical_info = {};
     uint8_t volume_percent = 35;
     uint8_t pcm_filter = 0;
+    bool dac_pll_auto = false;
     AudioOutputMode output_mode = AudioOutputMode::NormalHeadphones;
     bool mute = false;
     bool bt_sink_enable = false;
@@ -266,6 +269,8 @@ static void audio_task_reset_music_last_pcm();
 static uint8_t g_task_volume_percent = 35U;
 static volatile uint8_t g_nsf_gain_compensation_db = 3U;
 static uint8_t g_task_pcm_filter = 0;
+static bool g_task_dac_pll_auto = false;
+static bool g_dac_clock_asp_fallback = false;
 static AudioOutputMode g_task_output_mode = AudioOutputMode::NormalHeadphones;
 static bool g_task_user_muted = false;
 static uint32_t g_flac_starve_grace_attempts = 0;
@@ -816,6 +821,14 @@ static void audio_task_publish_snapshot()
     snapshot.volume_percent = g_task_volume_percent;
     snapshot.wired_line_direct = g_task_output_mode == AudioOutputMode::LineDirect && !g_music_bt_only;
     snapshot.user_muted = g_task_user_muted;
+    snapshot.dac_pll_auto = g_task_dac_pll_auto;
+    snapshot.dac_pll_fallback = g_pipeline_headphone_enabled && g_task_dac_pll_auto &&
+        (cs43131_is_pll_fallback() || g_dac_clock_asp_fallback);
+    snapshot.dac_mclk_hz = g_pipeline_headphone_enabled
+        ? (cs43131_is_pll_active() ? dac_clock::pll_hz : dac_clock::direct_hz) : 0U;
+    snapshot.dac_clock_pending = snapshot.dac_mclk_hz != 0U &&
+        !snapshot.dac_pll_fallback &&
+        dac_clock::uses_pll(g_task_dac_pll_auto, i2s_output_sample_rate_hz()) != cs43131_is_pll_active();
 
     portENTER_CRITICAL(&g_snapshot_mux);
     g_snapshot = snapshot;
@@ -1131,6 +1144,7 @@ static const char *audio_command_name(AudioCommandType type)
         case AudioCommandType::SetVolume: return "VOLUME";
         case AudioCommandType::SetOutputMode: return "OUTPUT_MODE";
         case AudioCommandType::SetPcmFilter: return "PCM_FILTER";
+        case AudioCommandType::SetDacPllAuto: return "DAC_CLOCK_MODE";
         case AudioCommandType::SetMute: return "MUTE";
         case AudioCommandType::BluetoothSinkEnable: return "BT_SINK_OUTPUT";
         case AudioCommandType::MusicDeepSuspend: return "MUSIC_DEEP_SUSPEND";
@@ -1634,6 +1648,7 @@ static esp_err_t audio_task_power_down_output_hardware(const char *owner)
     // a failed start/delete. Such a handle is not reported as "started".
     audio_task_remember_first_error(i2s_output_stop(), &first_error);
     g_pipeline_i2s_started = false;
+    g_dac_clock_asp_fallback = false;
 
     g_pcm_unmute_pending = false;
     audio_task_reset_pcm_fade_in();
@@ -1832,7 +1847,7 @@ static void audio_task_verify_index_snapshot(
 #endif
 }
 
-static esp_err_t audio_task_start_output_hardware(
+static esp_err_t audio_task_start_output_hardware_once(
     uint32_t sample_rate_hz,
     uint16_t bits_per_sample,
     uint16_t channels,
@@ -1840,10 +1855,13 @@ static esp_err_t audio_task_start_output_hardware(
     const AudioRequest *transport_request,
     bool arm_unmute,
     const char *fade_reason,
-    bool video_i2s_profile = false,
-    bool nsf_i2s_profile = false,
-    bool bt_sink_i2s_profile = false)
+    bool video_i2s_profile,
+    bool nsf_i2s_profile,
+    bool bt_sink_i2s_profile,
+    bool pll_auto,
+    bool *retry_direct)
 {
+    *retry_direct = false;
     if (sample_rate_hz == 0U || channels == 0U) return ESP_ERR_INVALID_ARG;
     // AudioTask owns the single wired render scratch for the lifetime of the
     // service, not per track. Never fall back to internal RAM or allocate on
@@ -1873,7 +1891,7 @@ static esp_err_t audio_task_start_output_hardware(
         static_cast<unsigned>(channels));
 
     g_pipeline_clock_prepared = true;
-    esp_err_t ret = cs43131_prepare_pcm_playback_32bit(sample_rate_hz);
+    esp_err_t ret = cs43131_prepare_pcm_playback_32bit(sample_rate_hz, pll_auto);
     if (ret != ESP_OK) {
         audio_task_shutdown_output_hardware(sample_rate_hz, label);
         return ret;
@@ -1969,8 +1987,10 @@ static esp_err_t audio_task_start_output_hardware(
     AUDIO_POP_TRACE_LOG("ASP_STABLE status=0x%02X", asp_status);
     if ((asp_status & 0xF8U) != 0) {
         ESP_LOGE(TAG, "ASP 时序异常，拒绝开启耳放：INT_STATUS2=0x%02X", asp_status);
-        audio_task_shutdown_output_hardware(sample_rate_hz, label);
-        return ESP_FAIL;
+        const bool pll_was_active = cs43131_is_pll_active();
+        const esp_err_t cleanup = audio_task_shutdown_output_hardware(sample_rate_hz, label);
+        *retry_direct = pll_was_active && cleanup == ESP_OK;
+        return cleanup != ESP_OK ? cleanup : ESP_FAIL;
     }
     if (transport_request != nullptr &&
         audio_task_transport_request_superseded(transport_request, "before_headphone_enable")) {
@@ -2018,6 +2038,41 @@ static esp_err_t audio_task_start_output_hardware(
         audio_task_reset_pcm_fade_in();
     }
     return ESP_OK;
+}
+
+static esp_err_t audio_task_start_output_hardware(
+    uint32_t sample_rate_hz,
+    uint16_t bits_per_sample,
+    uint16_t channels,
+    const char *owner,
+    const AudioRequest *transport_request,
+    bool arm_unmute,
+    const char *fade_reason,
+    bool video_i2s_profile = false,
+    bool nsf_i2s_profile = false,
+    bool bt_sink_i2s_profile = false)
+{
+    g_dac_clock_asp_fallback = false;
+    bool retry_direct = false;
+    esp_err_t ret = audio_task_start_output_hardware_once(sample_rate_hz, bits_per_sample,
+        channels, owner, transport_request, arm_unmute, fade_reason, video_i2s_profile,
+        nsf_i2s_profile, bt_sink_i2s_profile, g_task_dac_pll_auto, &retry_direct);
+    if (retry_direct) {
+        if (transport_request != nullptr &&
+            audio_task_transport_request_superseded(transport_request, "before_dac_direct_fallback")) {
+            return ESP_ERR_INVALID_STATE;
+        }
+        // Only a PLL-active ASP timing failure after successful teardown
+        // can retry Direct. Do not retry independent DMA, I/O or HP errors.
+        ESP_LOGW(TAG, "DAC_CLOCK: PLL ASP时序异常，单次重试Direct");
+        bool ignored = false;
+        ret = audio_task_start_output_hardware_once(sample_rate_hz, bits_per_sample,
+            channels, owner, transport_request, arm_unmute, fade_reason, video_i2s_profile,
+            nsf_i2s_profile, bt_sink_i2s_profile, false, &ignored);
+        g_dac_clock_asp_fallback = ret == ESP_OK;
+    }
+    if (ret == ESP_OK) audio_task_publish_snapshot();
+    return ret;
 }
 
 static bool nas_mp3_index_allows_cbr_seek(const MediaTechnicalInfo &tech)
@@ -6572,6 +6627,96 @@ static void audio_task_handle_set_pcm_filter(AudioRequest *request)
     audio_request_complete(request, ret == ESP_OK, ret);
 }
 
+// Clock switching is a hardware-only restart on AudioTask. Keep Music
+// decoder/source, queue, playback revision and submitted frame clock intact.
+// A temporary Video/NSF owner is never disrupted by this optional experiment.
+static void audio_task_handle_set_dac_pll_auto(AudioRequest *request)
+{
+    if (!request) return;
+    g_task_last_request_id = request->request_id;
+    const bool previous = g_task_dac_pll_auto;
+    const bool requested = request->dac_pll_auto;
+    if (previous == requested) {
+        audio_request_complete(request, true, ESP_OK);
+        return;
+    }
+    const bool sink = g_bt_sink_output_active;
+    const uint32_t rate = g_pipeline_i2s_started ? i2s_output_sample_rate_hz() : 0U;
+    const bool wants_pll = dac_clock::uses_pll(requested, rate);
+    const bool actual_pll = cs43131_is_pll_active();
+    if (!g_pipeline_headphone_enabled || rate == 0U || wants_pll == actual_pll ||
+        g_video_mp3_active || g_nsf_active) {
+        g_task_dac_pll_auto = requested;
+        audio_task_publish_snapshot();
+        ESP_LOGI(TAG, "DAC_CLOCK: preference=%s %s",
+            requested ? "PLL_AUTO" : "DIRECT",
+            (g_video_mp3_active || g_nsf_active) && wants_pll != actual_pll
+                ? "deferred until next hardware start" : "no hardware restart required");
+        audio_request_complete(request, true, ESP_OK);
+        return;
+    }
+    // Only live Music or phone sink can be rebuilt here; any other owner
+    // retains its current clock until next hardware startup.
+    if (!sink && (!pcm_decoder_is_open(&g_decoder) || g_music_bt_only ||
+        (g_task_state != AudioPlaybackState::Playing &&
+         g_task_state != AudioPlaybackState::Paused &&
+         g_task_state != AudioPlaybackState::Prepared))) {
+        g_task_dac_pll_auto = requested;
+        audio_task_publish_snapshot();
+        audio_request_complete(request, true, ESP_OK);
+        return;
+    }
+    const char *owner = sink ? "Bluetooth-Sink" : "Music";
+    const uint16_t bits = sink ? 16U : g_task_bits_per_sample;
+    const uint16_t channels = sink ? 2U : g_task_channels;
+    const bool running = sink || g_task_state == AudioPlaybackState::Playing;
+    esp_err_t ret = audio_task_shutdown_output_hardware(rate, owner);
+    if (ret == ESP_OK) {
+        g_task_dac_pll_auto = requested;
+        ret = audio_task_start_output_hardware(rate, bits, channels, owner,
+            nullptr, running, "dac_clock_switch", false, false, sink);
+        if (ret != ESP_OK) {
+            // Start already cleaned up on failure. Retry the previous
+            // preference once, after verified hardware shutdown only.
+            const esp_err_t first_error = ret;
+            g_task_dac_pll_auto = previous;
+            const esp_err_t cleanup = audio_task_shutdown_output_hardware(rate, owner);
+            if (cleanup == ESP_OK) {
+                ret = audio_task_start_output_hardware(rate, bits, channels, owner,
+                    nullptr, running, "dac_clock_rollback", false, false, sink);
+                if (ret == ESP_OK) {
+                    if (sink) (void)bt_audio_sink_trim_latency(rate * 110U / 1000U);
+                    audio_task_publish_snapshot();
+                    ESP_LOGW(TAG, "DAC_CLOCK: switch failed=%s; previous mode restored",
+                        esp_err_to_name(first_error));
+                    audio_request_complete(request, false, first_error);
+                    return;
+                }
+            } else ret = cleanup;
+        }
+    }
+    if (ret != ESP_OK) {
+        g_task_dac_pll_auto = previous;
+        ESP_LOGE(TAG, "DAC_CLOCK: safe hardware recovery failed: %s", esp_err_to_name(ret));
+        if (sink) {
+            (void)audio_task_shutdown_output_hardware(rate, owner);
+            g_bt_sink_output_active = false;
+            g_bt_sink_output_rate = 0U;
+            g_bt_sink_fft_frames = 0ULL;
+            audio_spectrum_snapshot_reset(g_task_playback_revision, UINT32_MAX, 0U);
+            g_bt_sink_retry_due = xTaskGetTickCount() + pdMS_TO_TICKS(2000);
+            audio_task_publish_snapshot();
+        } else {
+            audio_task_fail_stream(ret, "DAC时钟切换");
+        }
+        audio_request_complete(request, false, ret);
+        return;
+    }
+    if (sink) (void)bt_audio_sink_trim_latency(rate * 110U / 1000U);
+    audio_task_publish_snapshot();
+    audio_request_complete(request, true, ESP_OK);
+}
+
 static void audio_task_handle_set_mute(AudioRequest *request)
 {
     if (request == nullptr) {
@@ -6768,6 +6913,9 @@ static void audio_task_process_request(AudioRequest *request)
             break;
         case AudioCommandType::SetPcmFilter:
             audio_task_handle_set_pcm_filter(request);
+            break;
+        case AudioCommandType::SetDacPllAuto:
+            audio_task_handle_set_dac_pll_auto(request);
             break;
         case AudioCommandType::SetMute:
             audio_task_handle_set_mute(request);
@@ -6993,8 +7141,9 @@ static bool audio_service_finish_submit_caller(AudioRequest *request, bool wait)
         request->type == AudioCommandType::NsfStart ||
         request->type == AudioCommandType::NsfSetTrack ||
         request->type == AudioCommandType::NsfStop;
+    const bool clock_long_wait = request->type == AudioCommandType::SetDacPllAuto;
     const TickType_t wait_timeout =
-        nsf_long_wait ? AUDIO_NSF_SYNC_WAIT_TIMEOUT : AUDIO_SYNC_WAIT_TIMEOUT;
+        (nsf_long_wait || clock_long_wait) ? AUDIO_NSF_SYNC_WAIT_TIMEOUT : AUDIO_SYNC_WAIT_TIMEOUT;
     const bool completed = xSemaphoreTake(request->done, wait_timeout) == pdTRUE;
     const bool success = completed && request->success;
     if (!completed) {
@@ -7002,11 +7151,12 @@ static bool audio_service_finish_submit_caller(AudioRequest *request, bool wait)
             ? "NSF_START"
             : (request->type == AudioCommandType::NsfSetTrack
                 ? "NSF_SET_TRACK"
-                : (request->type == AudioCommandType::NsfStop ? "NSF_STOP" : "GENERIC"));
+                : (request->type == AudioCommandType::NsfStop ? "NSF_STOP" :
+                    (clock_long_wait ? "DAC_CLOCK_MODE" : "GENERIC")));
         ESP_LOGE(TAG, "等待音频命令完成超时：请求=%lu type=%s timeout=%lums",
             static_cast<unsigned long>(request->request_id),
             type_name,
-            static_cast<unsigned long>(nsf_long_wait ? 3000U : 1500U));
+            static_cast<unsigned long>((nsf_long_wait || clock_long_wait) ? 3000U : 1500U));
     }
     audio_request_release(request);
     return success;
@@ -7576,6 +7726,14 @@ bool audio_service_set_pcm_filter(uint8_t filter, bool wait)
     AudioRequest *request = audio_request_create(AudioCommandType::SetPcmFilter, wait);
     if (!request) return false;
     request->pcm_filter = filter;
+    return audio_service_submit(request, wait);
+}
+
+bool audio_service_set_dac_pll_auto(bool enabled, bool wait)
+{
+    AudioRequest *request = audio_request_create(AudioCommandType::SetDacPllAuto, wait);
+    if (!request) return false;
+    request->dac_pll_auto = enabled;
     return audio_service_submit(request, wait);
 }
 

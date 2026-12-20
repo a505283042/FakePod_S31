@@ -376,7 +376,7 @@ static uint16_t detail_row_count_for_page(SettingsPage page)
         case SettingsPage::Applications: return 5U;
         case SettingsPage::MusicPlayer: return 5U;
         case SettingsPage::ElectronicFlow: return 1U;
-        case SettingsPage::System: return 9U;
+        case SettingsPage::System: return 10U;
         case SettingsPage::About: return 6U;
         case SettingsPage::Main:
         default:
@@ -926,6 +926,29 @@ static void filter_click_cb(lv_event_t *event)
         if (device_settings_set_pcm_filter(next) != ESP_OK) {
             (void)audio_service_set_pcm_filter(before.pcm_filter, true);
         }
+    }
+    g_audio_mode_switching = false;
+    g_pending_page = SettingsPage::System;
+    lv_async_call(show_page_async, nullptr);
+}
+
+static void dac_clock_click_cb(lv_event_t *event)
+{
+    if (!click_is_valid(event) || g_audio_mode_switching) return;
+    DeviceSettingsSnapshot before = {};
+    if (!device_settings_get_snapshot(&before)) return;
+    const bool next = !before.dac_pll_auto;
+    g_audio_mode_switching = true;
+    if (audio_service_set_dac_pll_auto(next, true)) {
+        if (device_settings_set_dac_pll_auto(next) != ESP_OK) {
+            (void)audio_service_set_dac_pll_auto(before.dac_pll_auto, true);
+            ESP_LOGE(TAG, "DAC时钟偏好保存失败");
+        }
+    } else {
+        // Also queues a rollback after a caller timeout; AudioTask serializes
+        // it after the original request, so NVS and preference cannot drift.
+        (void)audio_service_set_dac_pll_auto(before.dac_pll_auto, true);
+        ESP_LOGE(TAG, "DAC时钟切换失败");
     }
     g_audio_mode_switching = false;
     g_pending_page = SettingsPage::System;
@@ -2975,7 +2998,15 @@ static void create_system_page(const DeviceSettingsSnapshot &settings)
         ui_font_click_cb);
     add_clickable_detail_row(7, "PCM滤波", device_settings_pcm_filter_name(settings.pcm_filter),
         SettingsDetailIcon::AudioOutput, filter_click_cb);
-    add_clickable_detail_row(8, "直通(仅线路)",
+    AudioStateSnapshot clock = {};
+    (void)audio_service_get_snapshot(&clock);
+    const char *clock_label = !settings.dac_pll_auto
+        ? (clock.dac_clock_pending ? "Direct(待切)" : "Direct")
+        : (clock.dac_pll_fallback ? "PLL(回退)" :
+           (clock.dac_clock_pending ? "PLL(待切)" : "PLL自动"));
+    add_clickable_detail_row(8, "DAC时钟", clock_label,
+        SettingsDetailIcon::AudioOutput, dac_clock_click_cb);
+    add_clickable_detail_row(9, "直通(仅线路)",
         settings.audio_output_mode == DeviceAudioOutputMode::LineDirect ? "退出0dB" :
         settings.audio_output_mode == DeviceAudioOutputMode::LineOut ? "确认开启" : "先选线路可调",
         SettingsDetailIcon::AudioOutput, line_direct_click_cb);

@@ -613,6 +613,13 @@ static void boot_state_update()
 #if APP_DIAG_BOOT_VERBOSE
             ESP_LOGI(TAG, "正式播放器音频服务已就绪");
 #endif
+            // Apply the persisted DAC clock preference before any restored
+            // local/NAS playback can start. Missing/invalid NVS defaults Direct.
+            DeviceSettingsSnapshot clock_settings = {};
+            if (device_settings_get_snapshot(&clock_settings) &&
+                !audio_service_set_dac_pll_auto(clock_settings.dac_pll_auto, true)) {
+                ESP_LOGW(TAG, "DAC时钟偏好恢复失败，保留Direct模式");
+            }
             if (!boot_issue_recorded(BootIssue::PersistenceUnavailable) &&
                 !persistent_state_restore_audio()) {
                 boot_record_issue(

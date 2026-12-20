@@ -92,6 +92,7 @@ struct DeviceSettingsSnapshot {
     bool wifi_enabled = false;
     DeviceAudioOutputMode audio_output_mode = DeviceAudioOutputMode::NormalHeadphones;
     uint8_t pcm_filter = 0;
+    bool dac_pll_auto = false; // Direct is the compatibility default.
     uint8_t brightness_level = 60U;          // CO5300 正常显示亮度 5~100%；0 保留给熄屏。
     DeviceAuxKeyMode aux_key_mode = DeviceAuxKeyMode::Volume;
     uint16_t auto_screen_off_seconds = 0U;   // 0=永不。
@@ -130,6 +131,7 @@ const char *device_settings_bluetooth_sink_codec_name(DeviceBluetoothSinkCodec c
 esp_err_t device_settings_set_wireless_enabled(bool ble_enabled, bool wifi_enabled);
 esp_err_t device_settings_set_audio_output_mode(DeviceAudioOutputMode mode);
 esp_err_t device_settings_set_pcm_filter(uint8_t filter);
+esp_err_t device_settings_set_dac_pll_auto(bool enabled);
 const char *device_settings_pcm_filter_name(uint8_t filter);
 esp_err_t device_settings_set_brightness_level(uint8_t level);
 esp_err_t device_settings_set_aux_key_mode(DeviceAuxKeyMode mode);
