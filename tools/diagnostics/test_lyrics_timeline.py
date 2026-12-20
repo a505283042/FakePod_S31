@@ -1,0 +1,190 @@
+#!/usr/bin/env python3
+"""Compile the actual lyrics parser/projection + TextEncoding on a host.
+ESP/FreeRTOS interfaces are stubbed; this is not a device playback test.
+"""
+from pathlib import Path
+import subprocess
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[2]
+service = (ROOT / "src/ui/lyrics/lyrics_service.cpp").read_text()
+def section(a, b):
+    i = service.index(a)
+    return service[i:service.index(b, i)]
+
+prefix = r'''
+#include <algorithm>
+#include <cassert>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <unordered_set>
+#include "esp_heap_caps.h"
+#include "lyrics_service.h"
+#include "text_encoding.h"
+static unsigned alloc_calls = 0, fail_at = 0;
+static std::unordered_set<void*> live;
+void *heap_caps_malloc(size_t n, unsigned caps) {
+    assert(caps & MALLOC_CAP_SPIRAM);
+    ++alloc_calls;
+    if (alloc_calls == fail_at) return nullptr;
+    void *p = malloc(n);
+    if (p) live.insert(p);
+    return p;
+}
+void heap_caps_free(void *p) {
+    if (p) { assert(live.erase(p) == 1); free(p); }
+}
+#define ESP_LOGI(...) ((void)0)
+'''
+tests = r'''
+static LyricsDocument parse(const std::string &s) {
+    LyricsDocument d = {};
+    assert(lyrics_parse_utf8_lrc(s.data(), s.size(), &d) == ESP_OK);
+    return d;
+}
+static const char *text(const LyricsDocument &d, uint32_t i) {
+    return d.text_pool + lyrics_group_row(d,i).text_off;
+}
+static void release(LyricsDocument &d) {
+    lyrics_document_release(&d);
+    assert(live.empty());
+}
+static LyricsWindowLine at(const LyricsDocument &d, uint32_t i, uint64_t ms) {
+    LyricsWindowLine line = {};
+    lyrics_copy_utf8(line.text, sizeof(line.text), text(d,i));
+    lyrics_project_words(d, lyrics_group_row(d,i), ms, &line);
+    return line;
+}
+int main() {
+    {
+        auto d = parse("[offset:100]\n[00:12.00][00:20.000]hello &amp; world\n[00:10.00]先\n");
+        assert(d.line_count == 3 && d.row_count == 3 && d.word_count == 0);
+        assert(lyrics_group_row(d,0).time_ms == 10100);
+        assert(lyrics_group_row(d,1).time_ms == 12100);
+        assert(!strcmp(text(d,1), "hello & world"));
+        assert(!strcmp(text(d,2), "hello & world"));
+        release(d); puts("PASS ordinary LRC / repeats / offset / entities");
+    }
+    {
+        auto d = parse("[00:12.00]晚[00:12.30]风[00:12.80]\n[00:15.000]next\n");
+        assert(d.line_count == 2 && d.word_count == 2 && !strcmp(text(d,0),"晚风"));
+        auto w = at(d,0,12450);
+        assert(w.word_timed && w.completed_utf8_bytes == 3 && w.active_word_begin == 3 &&
+               w.active_word_end == 6 && w.active_word_progress_permille == 300);
+        auto back = at(d,0,12150);
+        assert(back.active_word_progress_permille == 500 && !back.completed_utf8_bytes);
+        release(d); puts("PASS square word LRC / forward and backward seek");
+    }
+    {
+        auto d = parse("[00:12.00]<00:12.00>Good <00:12.50>night<00:13.00>\n");
+        assert(!strcmp(text(d,0),"Good night"));
+        assert(d.word_count == 2 && d.words[0].end_byte == 5);
+        auto w = at(d,0,12750);
+        assert(w.completed_utf8_bytes == 5 && w.active_word_progress_permille == 500);
+        release(d); puts("PASS enhanced ESLyric / word spacing / terminal marker");
+    }
+    {
+        auto d = parse("[12000,1000](12000,300,0)晚(12400,500,0)风\n");
+        assert(!strcmp(text(d,0),"晚风") && d.word_count == 2);
+        assert(at(d,0,12350).completed_utf8_bytes == 3 && at(d,0,12350).active_word_end == 0);
+        assert(at(d,0,12650).active_word_progress_permille == 500);
+        release(d); puts("PASS YRC / explicit gap");
+    }
+    {
+        auto d = parse("[12000,1000]晚(12000,300)风(12400,500)\n");
+        assert(!strcmp(text(d,0),"晚风") && d.word_count == 2);
+        assert(at(d,0,12650).active_word_progress_permille == 500);
+        release(d); puts("PASS plaintext QRC");
+    }
+    {
+        auto d = parse("[00:12.00]<00:12.00>星<00:12.50>\n[00:12.00]Star\n[00:12.00]Hoshi\n[00:12.00]Star\n[00:13.00]次\n");
+        assert(d.line_count == 2 && d.row_count == 4 && d.groups);
+        assert(!strcmp(text(d,0),"星"));
+        assert(!strcmp(d.text_pool + d.lines[1].text_off,"Star"));
+        assert(!strcmp(d.text_pool + d.lines[2].text_off,"Hoshi"));
+        assert(lyrics_group_first(d,1)==3);
+        release(d); puts("PASS simultaneous independent variants");
+    }
+    {
+        auto d = parse("[offset:-500]\n[00:00.200]<00:00.200>A<00:00.800>B<00:01.000>\n");
+        assert(lyrics_group_row(d,0).time_ms == 0);
+        assert(at(d,0,0).active_word_progress_permille == 500);
+        release(d); puts("PASS negative offset across playback origin");
+    }
+    {
+        auto d = parse("[00:10.00]<00:11.00>坏<00:10.50>轴<00:12.00>\n");
+        assert(d.word_count == 0 && !strcmp(text(d,0),"坏轴"));
+        release(d); puts("PASS invalid word ordering degrades to line");
+    }
+    {
+        auto d = parse("[42949672960:00.00]bad\n[00:15.00]ok\n");
+        assert(d.line_count == 1 && !strcmp(text(d,0),"ok"));
+        release(d); puts("PASS overflow rejected");
+    }
+    {
+        std::string s = "[00:00.00]";
+        for (int i = 0; i < 80; ++i) s += "星";
+        auto d = parse(s);
+        auto w = at(d,0,0);
+        assert(strlen(w.text) == 189);
+        release(d); puts("PASS UTF-8 truncation");
+    }
+    {
+        alloc_calls = 0; fail_at = 3;
+        auto d = parse("[00:12.00]<00:12.00>A<00:13.00>\n");
+        assert(!d.words && !d.word_count && !strcmp(text(d,0),"A"));
+        release(d);
+        alloc_calls = 0; fail_at = 1;
+        LyricsDocument bad = {};
+        const char *lrc = "[00:10.00]hello";
+        assert(lyrics_parse_utf8_lrc(lrc,strlen(lrc),&bad) == ESP_ERR_NO_MEM);
+        assert(live.empty());
+        fail_at = 0; puts("PASS allocation failures / release");
+    }
+    {
+        alloc_calls = 0; fail_at = 3; // plain line allocations rows, pool, groups
+        auto d = parse("[00:01.00]A\n[00:01.00]B\n");
+        assert(d.line_count == 1 && d.row_count == 1 && !d.groups);
+        release(d); fail_at = 0; puts("PASS group index allocation fallback");
+    }
+    {
+        std::string str = "[00:10.00]";
+        str += "\xd0\xc7"; // GBK 星
+        LyricsDocument d = {};
+        assert(lyrics_parse_lrc(str.data(),str.size(),&d)==ESP_OK);
+        assert(!strcmp(text(d,0),"星"));
+        release(d);
+        std::string utf16 = "\xff\xfe";
+        for (char c : std::string("[00:10.00]A")) { utf16 += c; utf16 += '\0'; }
+        assert(lyrics_parse_lrc(utf16.data(),utf16.size(),&d)==ESP_OK);
+        assert(!strcmp(text(d,0),"A"));
+        release(d); puts("PASS actual GBK / UTF-16LE conversion");
+    }
+}
+'''
+with tempfile.TemporaryDirectory() as t:
+    p = Path(t)
+    (p/"freertos").mkdir()
+    (p/"freertos/FreeRTOS.h").write_text("#pragma once\nusing TickType_t = unsigned;\n")
+    (p/"esp_err.h").write_text("""#pragma once
+using esp_err_t=int;
+enum { ESP_OK=0, ESP_ERR_INVALID_ARG=1, ESP_ERR_INVALID_SIZE=2,
+ESP_ERR_NO_MEM=3, ESP_ERR_INVALID_RESPONSE=4, ESP_ERR_NOT_FOUND=5,
+ESP_ERR_NOT_SUPPORTED=6 };
+""")
+    (p/"esp_heap_caps.h").write_text("""#pragma once
+#include <stddef.h>
+#define MALLOC_CAP_SPIRAM 1U
+#define MALLOC_CAP_8BIT 2U
+void *heap_caps_malloc(size_t, unsigned);
+void heap_caps_free(void *);
+""")
+    source = prefix + section("static constexpr size_t LYRICS_FILE_MAX_BYTES", "static constexpr size_t LYRICS_READ_CHUNK_BYTES") + section("static constexpr size_t LYRICS_MAX_TIMESTAMPS_PER_TEXT_LINE", "struct LyricsLoadRequest") + section("struct LyricsWordRow", "static QueueHandle_t") + section("static void *lyrics_psram_alloc", "static bool lyrics_request_is_latest") + section("static bool parse_uint_component", "static const char *lyrics_document_text") + tests
+    (p/"test.cpp").write_text(source)
+    exe=p/"test"
+    subprocess.run(["g++","-std=c++17","-Wall","-Wextra","-Werror","-fsanitize=undefined","-fno-sanitize-recover=all",
+        "-I",str(p),"-I",str(ROOT/"src/ui/lyrics"),"-I",str(ROOT/"src/text"),
+        str(p/"test.cpp"),str(ROOT/"src/text/text_encoding.cpp"),"-o",str(exe)],check=True)
+    subprocess.run([str(exe)],check=True)

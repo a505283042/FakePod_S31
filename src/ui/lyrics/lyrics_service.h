@@ -6,7 +6,7 @@
 #include "esp_err.h"
 #include "freertos/FreeRTOS.h"
 
-// P1.4.1 先消费 Catalog 中已扫描出的 External Synced LRC。
+// 支持 Catalog 外置歌词及当前本地曲目的逐字歌词候选。
 // 歌词正文由低优先级 LyricsTask 从 TF 卡增量读取并解析；LVGL 只读取轻量窗口快照。
 enum class LyricsLoadState : uint8_t
 {
@@ -20,6 +20,7 @@ enum class LyricsLoadState : uint8_t
 
 static constexpr size_t LYRICS_VIEW_WINDOW_LINES = 5U;
 static constexpr size_t LYRICS_VIEW_TEXT_BYTES = 192U;
+static constexpr size_t LYRICS_MAX_ALTERNATES = 2U;
 
 struct LyricsWindowLine
 {
@@ -27,6 +28,14 @@ struct LyricsWindowLine
     bool current = false;
     uint32_t time_ms = 0;
     char text[LYRICS_VIEW_TEXT_BYTES] = {};
+    // Only current line has word projection; offsets index normalized UTF-8.
+    uint32_t end_ms = UINT32_MAX;
+    bool has_explicit_end = false;
+    bool word_timed = false;
+    uint16_t completed_utf8_bytes = 0;
+    uint16_t active_word_begin = 0;
+    uint16_t active_word_end = 0;
+    uint16_t active_word_progress_permille = 0;
 };
 
 struct LyricsWindowSnapshot
@@ -40,6 +49,8 @@ struct LyricsWindowSnapshot
     uint32_t line_count = 0;
     uint32_t current_line_index = UINT32_MAX;
     LyricsWindowLine lines[LYRICS_VIEW_WINDOW_LINES] = {};
+    // The format does not necessarily identify the language of simultaneous lines.
+    uint8_t alternate_count = 0;
 };
 
 // 启动低优先级 LyricsTask。任务平时阻塞等待请求，不参与 AudioTask 热路径。
@@ -54,6 +65,9 @@ void lyrics_service_resume_storage_after_handoff();
 bool lyrics_service_request_track(uint32_t track_index);
 
 // 根据 AudioStateSnapshot.position_ms 获取当前行前后各两行的只读副本。
-bool lyrics_service_get_window(uint32_t track_index, uint64_t position_ms, LyricsWindowSnapshot *out_snapshot);
+// variant=0 is primary, 1/2 are unlabelled alternatives if present.
+bool lyrics_service_get_window(uint32_t track_index, uint64_t position_ms,
+                               LyricsWindowSnapshot *out_snapshot, uint8_t variant = 0);
 
 const char *lyrics_load_state_name_cn(LyricsLoadState state);
+

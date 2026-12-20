@@ -36,6 +36,9 @@ static constexpr size_t LYRICS_READ_CHUNK_BYTES = 2048U;
 static constexpr uint32_t LYRICS_FLAC_SAFE_PERCENT = 92U;
 static constexpr TickType_t LYRICS_RETRY_DELAY_TICKS = 1U;
 static constexpr size_t LYRICS_MAX_TIMESTAMPS_PER_TEXT_LINE = 16U;
+static constexpr size_t LYRICS_MAX_ROWS = 16384U;
+static constexpr size_t LYRICS_MAX_WORDS = 16384U;
+static constexpr uint32_t LYRICS_UNKNOWN_END = UINT32_MAX;
 
 struct LyricsLoadRequest
 {
@@ -45,10 +48,23 @@ struct LyricsLoadRequest
     bool is_nas = false;
 };
 
+struct LyricsWordRow
+{
+    uint32_t start_ms = 0; // relative to unadjusted line start
+    uint32_t end_ms = LYRICS_UNKNOWN_END;
+    uint32_t begin_byte = 0; // normalized UTF-8 byte offsets
+    uint32_t end_byte = 0;
+};
+
 struct LyricsLineRow
 {
     uint32_t time_ms = 0;
+    uint32_t raw_time_ms = 0;
     uint32_t text_off = 0;
+    uint32_t word_start = 0;
+    uint32_t word_count = 0;
+    uint32_t ordinal = 0;
+    uint32_t duration_ms = LYRICS_UNKNOWN_END;
 };
 
 struct LyricsDocument
@@ -57,7 +73,12 @@ struct LyricsDocument
     uint32_t track_index = UINT32_MAX;
     bool is_nas = false;
     LyricsLineRow *lines = nullptr;
-    uint32_t line_count = 0;
+    uint32_t line_count = 0; // distinct displayed time groups
+    uint32_t row_count = 0; // includes simultaneous language variants
+    uint32_t *groups = nullptr; // optional time group -> first row
+    LyricsWordRow *words = nullptr;
+    uint32_t word_count = 0;
+    int32_t offset_ms = 0;
     char *text_pool = nullptr;
     uint32_t text_pool_size = 0;
 };
@@ -85,9 +106,7 @@ static void *lyrics_psram_alloc(size_t bytes)
         return nullptr;
     }
     void *memory = heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (memory == nullptr) {
-        memory = heap_caps_malloc(bytes, MALLOC_CAP_8BIT);
-    }
+    // Optional lyrics must never consume the internal heap reserved for audio DMA.
     return memory;
 }
 
@@ -97,6 +116,8 @@ static void lyrics_document_release(LyricsDocument *doc)
         return;
     }
     heap_caps_free(doc->lines);
+    heap_caps_free(doc->groups);
+    heap_caps_free(doc->words);
     heap_caps_free(doc->text_pool);
     *doc = {};
 }
@@ -158,6 +179,7 @@ static void lyrics_mark_loading(const LyricsLoadRequest &request)
         return;
     }
     if (request.request_id == g_latest_request_id) {
+        lyrics_document_release(&g_document);
         g_state = LyricsLoadState::Loading;
         g_result = ESP_OK;
         g_loading_generation = request.catalog_generation;
@@ -225,6 +247,26 @@ static bool lyrics_copy_external_lrc_path(const LyricsLoadRequest &request, char
         return true;
     }
     return false;
+}
+
+// Probe only the current local track; no catalog format changes or full rescan.
+static bool lyrics_copy_sibling_path(const LyricsLoadRequest &request, const char *extension,
+                                     char *out, size_t capacity)
+{
+    if (request.is_nas || !media_catalog_v2_ready() ||
+        media_catalog_v2_generation() != request.catalog_generation) return false;
+    MediaTrackViewV2 track = {};
+    if (!media_catalog_v2_get_track_view(request.track_index, &track) || !track.path ||
+        track.generation != request.catalog_generation) return false;
+    const char *slash = strrchr(track.path, '/');
+    const char *dot = strrchr(track.path, '.');
+    if (!dot || (slash && dot < slash)) return false;
+    const size_t prefix = static_cast<size_t>(dot - track.path);
+    const size_t ext_len = strlen(extension);
+    if (prefix + ext_len + 1U > capacity) return false;
+    memcpy(out, track.path, prefix);
+    memcpy(out + prefix, extension, ext_len + 1U);
+    return media_catalog_v2_generation() == request.catalog_generation;
 }
 
 static esp_err_t lyrics_read_file(
@@ -463,7 +505,9 @@ static bool parse_uint_component(const char *&p, const char *end, uint32_t *valu
     }
     uint32_t parsed = 0U;
     while (p < end && *p >= '0' && *p <= '9') {
-        parsed = parsed * 10U + static_cast<uint32_t>(*p - '0');
+        const uint32_t digit = static_cast<uint32_t>(*p - '0');
+        if (parsed > (UINT32_MAX - digit) / 10U) return false;
+        parsed = parsed * 10U + digit;
         ++p;
     }
     *value = parsed;
@@ -499,6 +543,7 @@ static bool lyrics_parse_timestamp_tag(const char *begin, const char *end, uint3
         while (p < end && *p >= '0' && *p <= '9') {
             ++p; // 超过毫秒精度的尾数直接忽略。
         }
+        if (digits == 0U) return false;
         if (digits == 1U) fraction_ms = fraction * 100U;
         else if (digits == 2U) fraction_ms = fraction * 10U;
         else if (digits == 3U) fraction_ms = fraction;
@@ -564,46 +609,106 @@ static const char *lyrics_next_line(const char *p, const char *end)
     return p;
 }
 
-static size_t lyrics_count_timestamps(const char *data, size_t size, int32_t *out_offset_ms)
+enum class LyricsBodyStyle : uint8_t { Plain, Square, Enhanced, Prefix, Suffix };
+
+static const char *lyrics_tag_end(const char *p, const char *end, char close)
 {
-    const char *p = data;
-    const char *end = data + size;
-    size_t count = 0U;
-    int32_t global_offset = 0;
-    while (p < end) {
-        const char *line_end = lyrics_line_end(p, end);
-        const char *cursor = p;
-        while (cursor < line_end && *cursor == '[') {
-            const char *close = static_cast<const char *>(memchr(cursor + 1, ']', static_cast<size_t>(line_end - cursor - 1)));
-            if (close == nullptr) {
+    return static_cast<const char *>(memchr(p, close, std::min<size_t>(end - p, 48U)));
+}
+
+static bool lyrics_parse_pair(const char *p, const char *end,
+                              uint32_t *start, uint32_t *duration, bool allow_flag)
+{
+    if (!parse_uint_component(p, end, start) || p >= end || *p++ != ',' ||
+        !parse_uint_component(p, end, duration)) return false;
+    if (allow_flag && p < end && *p == ',') {
+        uint32_t flag = 0;
+        ++p;
+        if (!parse_uint_component(p, end, &flag)) return false;
+    }
+    return p == end && *duration < UINT32_MAX - *start;
+}
+
+static bool lyrics_read_word_tag(const char *p, const char *end, LyricsBodyStyle style,
+                                 const char **after, uint32_t *start, uint32_t *duration)
+{
+    if (p >= end || style == LyricsBodyStyle::Plain) return false;
+    const char open = style == LyricsBodyStyle::Square ? '[' :
+                      style == LyricsBodyStyle::Enhanced ? '<' : '(';
+    const char close = open == '[' ? ']' : open == '<' ? '>' : ')';
+    if (*p != open) return false;
+    const char *last = lyrics_tag_end(p + 1, end, close);
+    if (!last) return false;
+    *duration = LYRICS_UNKNOWN_END;
+    const bool ok = open == '('
+        ? lyrics_parse_pair(p + 1, last, start, duration, style == LyricsBodyStyle::Prefix)
+        : lyrics_parse_timestamp_tag(p + 1, last, start);
+    if (!ok) return false;
+    *after = last + 1;
+    return true;
+}
+
+struct LyricsLineHeader
+{
+    uint32_t times[LYRICS_MAX_TIMESTAMPS_PER_TEXT_LINE] = {};
+    size_t count = 0;
+    const char *body = nullptr;
+    LyricsBodyStyle style = LyricsBodyStyle::Plain;
+    uint32_t duration = LYRICS_UNKNOWN_END;
+};
+
+static LyricsLineHeader lyrics_read_header(const char *p, const char *end, int32_t *offset)
+{
+    LyricsLineHeader h = {};
+    while (p < end && *p == '[') {
+        const char *close = lyrics_tag_end(p + 1, end, ']');
+        if (!close) break;
+        uint32_t timestamp = 0, duration = 0;
+        if (lyrics_parse_timestamp_tag(p + 1, close, &timestamp)) {
+            if (h.count < LYRICS_MAX_TIMESTAMPS_PER_TEXT_LINE) h.times[h.count++] = timestamp;
+        } else if (h.count == 0 && lyrics_parse_pair(p + 1, close, &timestamp, &duration, false)) {
+            h.times[h.count++] = timestamp;
+            h.duration = duration;
+            p = close + 1;
+            break;
+        } else {
+            if (offset) lyrics_parse_offset_tag(p + 1, close, offset);
+            if (h.count) break; // literal text after time tag
+        }
+        p = close + 1;
+    }
+    while (p < end && (*p == ' ' || *p == '\t')) ++p;
+    h.body = p;
+    if (!h.count) return h;
+    const char *after = nullptr;
+    uint32_t start = 0, duration = 0;
+    if (h.duration != LYRICS_UNKNOWN_END) {
+        // YRC: (absolute_start,duration,flag)text. QRC: text(start,duration).
+        h.style = lyrics_read_word_tag(p, end, LyricsBodyStyle::Prefix, &after, &start, &duration)
+            ? LyricsBodyStyle::Prefix : LyricsBodyStyle::Suffix;
+    } else {
+        for (const char *q = p; q < end; ++q) {
+            if (lyrics_read_word_tag(q, end, LyricsBodyStyle::Enhanced, &after, &start, &duration)) {
+                h.style = LyricsBodyStyle::Enhanced;
                 break;
             }
-            uint32_t timestamp = 0U;
-            if (lyrics_parse_timestamp_tag(cursor + 1, close, &timestamp)) {
-                ++count;
-            } else {
-                int32_t parsed_offset = 0;
-                if (lyrics_parse_offset_tag(cursor + 1, close, &parsed_offset)) {
-                    global_offset = parsed_offset;
-                }
+            if (lyrics_read_word_tag(q, end, LyricsBodyStyle::Square, &after, &start, &duration)) {
+                h.style = LyricsBodyStyle::Square;
+                break;
             }
-            cursor = close + 1;
         }
-        p = lyrics_next_line(line_end, end);
     }
-    if (out_offset_ms != nullptr) {
-        *out_offset_ms = global_offset;
-    }
-    return count;
+    return h;
 }
 
 static int lyrics_line_compare(const void *left, const void *right)
 {
-    const LyricsLineRow *a = static_cast<const LyricsLineRow *>(left);
-    const LyricsLineRow *b = static_cast<const LyricsLineRow *>(right);
+    const auto *a = static_cast<const LyricsLineRow *>(left);
+    const auto *b = static_cast<const LyricsLineRow *>(right);
     if (a->time_ms < b->time_ms) return -1;
     if (a->time_ms > b->time_ms) return 1;
-    return 0;
+    // Preserve exporter order, even with an unstable qsort.
+    return a->ordinal < b->ordinal ? -1 : a->ordinal > b->ordinal ? 1 : 0;
 }
 
 static bool lyrics_decode_html_entity(
@@ -668,7 +773,8 @@ static esp_err_t lyrics_append_normalized_text(
     char *text_pool,
     size_t text_capacity,
     uint32_t *io_text_used,
-    uint32_t *out_text_off)
+    uint32_t *out_text_off,
+    bool trim_edges = true)
 {
     if (begin == nullptr || end == nullptr || begin > end || text_pool == nullptr ||
         io_text_used == nullptr || out_text_off == nullptr || *io_text_used >= text_capacity) {
@@ -703,7 +809,7 @@ static esp_err_t lyrics_append_normalized_text(
         if (codepoint == 0U) {
             continue;
         }
-        if (!has_text && (codepoint == ' ' || codepoint == '\t')) {
+        if (trim_edges && !has_text && (codepoint == ' ' || codepoint == '\t')) {
             continue;
         }
 
@@ -719,7 +825,7 @@ static esp_err_t lyrics_append_normalized_text(
         }
     }
 
-    while (write > text_off && (text_pool[write - 1U] == ' ' || text_pool[write - 1U] == '\t')) {
+    while (trim_edges && write > text_off && (text_pool[write - 1U] == ' ' || text_pool[write - 1U] == '\t')) {
         --write;
     }
     text_pool[write] = '\0';
@@ -728,114 +834,249 @@ static esp_err_t lyrics_append_normalized_text(
     return ESP_OK;
 }
 
-static esp_err_t lyrics_parse_utf8_lrc(
-    const char *data, size_t size, LyricsDocument *out_document)
+// Normalize segments before recording byte offsets. Spaces between English
+// words are preserved. All buffers are bounded, with no per-word allocations.
+static esp_err_t lyrics_append_timed_body(const LyricsLineHeader &h, const char *end,
+        char *pool, size_t capacity, uint32_t *text_used,
+        LyricsWordRow *words, uint32_t word_capacity, uint32_t *word_used)
 {
-    if (data == nullptr || size == 0U || out_document == nullptr) {
-        return ESP_ERR_INVALID_ARG;
+    const uint32_t text_begin = *text_used, checkpoint = *word_used;
+    const uint32_t base = h.times[0];
+    bool valid = words != nullptr;
+    bool have_cue = h.style == LyricsBodyStyle::Square;
+    uint32_t cue_start = base, cue_duration = LYRICS_UNKNOWN_END;
+    const bool suffix = h.style == LyricsBodyStyle::Suffix;
+    const char *segment = h.body;
+    auto append = [&](const char *begin, const char *finish, bool timed,
+                      uint32_t start, uint32_t duration, uint32_t next) -> esp_err_t {
+        uint32_t off = 0;
+        const esp_err_t ret = lyrics_append_normalized_text(
+            begin, finish, pool, capacity, text_used, &off, false);
+        if (ret != ESP_OK) return ret;
+        --*text_used; // next segment overwrites NUL
+        if (*text_used == off) return ESP_OK;
+        if (!timed) {
+            for (uint32_t i = off; i < *text_used; ++i)
+                if (pool[i] != ' ' && pool[i] != '\t') valid = false;
+            return ESP_OK;
+        }
+        if (!valid) return ESP_OK;
+        if (start < base || *word_used >= word_capacity) {
+            valid = false; return ESP_OK;
+        }
+        uint32_t finish_ms = LYRICS_UNKNOWN_END;
+        if (duration != LYRICS_UNKNOWN_END) {
+            if (duration > UINT32_MAX - start) { valid = false; return ESP_OK; }
+            finish_ms = start + duration;
+            if (h.duration != LYRICS_UNKNOWN_END && finish_ms - base > h.duration) {
+                valid = false; return ESP_OK;
+            }
+        } else if (next != LYRICS_UNKNOWN_END) {
+            if (next < start) { valid = false; return ESP_OK; }
+            finish_ms = next;
+        }
+        if (*word_used > checkpoint) {
+            const auto &prev = words[*word_used - 1U];
+            if (start - base < prev.start_ms ||
+                (prev.end_ms != LYRICS_UNKNOWN_END && start - base < prev.end_ms)) {
+                valid = false; return ESP_OK;
+            }
+        }
+        words[(*word_used)++] = {start - base,
+            finish_ms == LYRICS_UNKNOWN_END ? LYRICS_UNKNOWN_END : finish_ms - base,
+            off - text_begin, *text_used - text_begin};
+        return ESP_OK;
+    };
+    for (const char *p = h.body; p < end;) {
+        const char *after = nullptr;
+        uint32_t start = 0, duration = 0;
+        if (!lyrics_read_word_tag(p, end, h.style, &after, &start, &duration)) {
+            ++p; continue;
+        }
+        const esp_err_t ret = suffix
+            ? append(segment, p, true, start, duration, LYRICS_UNKNOWN_END)
+            : append(segment, p, have_cue, cue_start, cue_duration, start);
+        if (ret != ESP_OK) return ret;
+        have_cue = true;
+        cue_start = start;
+        cue_duration = duration;
+        segment = after;
+        p = after;
     }
+    const esp_err_t ret = append(segment, end, !suffix && have_cue, cue_start, cue_duration,
+                                 LYRICS_UNKNOWN_END);
+    if (ret != ESP_OK) return ret;
+    pool[(*text_used)++] = '\0';
+    if (!valid) *word_used = checkpoint;
+    return ESP_OK;
+}
 
-    int32_t global_offset_ms = 0;
-    const size_t timestamp_count = lyrics_count_timestamps(data, size, &global_offset_ms);
-    if (timestamp_count == 0U || timestamp_count > UINT32_MAX) {
-        return ESP_ERR_NOT_FOUND;
+static esp_err_t lyrics_parse_utf8_lrc(const char *data, size_t size, LyricsDocument *out)
+{
+    if (!data || !size || !out) return ESP_ERR_INVALID_ARG;
+    if (size > 3U * LYRICS_FILE_MAX_BYTES) return ESP_ERR_INVALID_SIZE;
+    int32_t offset = 0;
+    size_t row_capacity = 0, word_capacity = 0;
+    const char *end = data + size;
+    for (const char *p = data; p < end;) {
+        const char *line_end = lyrics_line_end(p, end);
+        const auto h = lyrics_read_header(p, line_end, &offset);
+        row_capacity += h.count;
+        if (row_capacity > LYRICS_MAX_ROWS) return ESP_ERR_INVALID_SIZE;
+        if (h.count && h.style != LyricsBodyStyle::Plain) {
+            if (word_capacity < LYRICS_MAX_WORDS) ++word_capacity;
+            for (const char *q = h.body; q < line_end && word_capacity < LYRICS_MAX_WORDS;) {
+                const char *after = nullptr;
+                uint32_t time, duration;
+                if (lyrics_read_word_tag(q, line_end, h.style, &after, &time, &duration)) {
+                    ++word_capacity; q = after;
+                } else ++q;
+            }
+        }
+        p = lyrics_next_line(line_end, end);
     }
-
-    LyricsLineRow *rows = static_cast<LyricsLineRow *>(lyrics_psram_alloc(
-        timestamp_count * sizeof(LyricsLineRow)));
-    char *text_pool = static_cast<char *>(lyrics_psram_alloc(size + 4U));
-    if (rows == nullptr || text_pool == nullptr) {
-        heap_caps_free(rows);
-        heap_caps_free(text_pool);
+    if (!row_capacity) return ESP_ERR_NOT_FOUND;
+    LyricsDocument doc = {};
+    doc.offset_ms = offset;
+    doc.lines = static_cast<LyricsLineRow *>(lyrics_psram_alloc(row_capacity * sizeof(LyricsLineRow)));
+    doc.text_pool = static_cast<char *>(lyrics_psram_alloc(size + 4U));
+    doc.words = static_cast<LyricsWordRow *>(lyrics_psram_alloc(word_capacity * sizeof(LyricsWordRow)));
+    if (!doc.lines || !doc.text_pool) {
+        lyrics_document_release(&doc);
         return ESP_ERR_NO_MEM;
     }
-    // Initialize default-valued C++ records within the existing PSRAM buffer.
-    std::fill_n(rows, timestamp_count, LyricsLineRow{});
-    text_pool[0] = '\0';
-    uint32_t text_used = 1U;
-    uint32_t row_used = 0U;
-
-    const char *p = data;
-    const char *end = data + size;
-    while (p < end && row_used < timestamp_count) {
+    if (!doc.words) word_capacity = 0; // optional word timing -> plain text
+    doc.text_pool[0] = '\0';
+    uint32_t text_used = 1U, row_used = 0U, word_used = 0U;
+    for (const char *p = data; p < end;) {
         const char *line_end = lyrics_line_end(p, end);
-        const char *cursor = p;
-        uint32_t timestamps[LYRICS_MAX_TIMESTAMPS_PER_TEXT_LINE] = {};
-        size_t timestamp_used = 0U;
-
-        while (cursor < line_end && *cursor == '[') {
-            const char *close = static_cast<const char *>(memchr(
-                cursor + 1, ']', static_cast<size_t>(line_end - cursor - 1)));
-            if (close == nullptr) {
-                break;
+        const auto h = lyrics_read_header(p, line_end, nullptr);
+        if (h.count) {
+            const char *finish = line_end;
+            while (finish > h.body && (finish[-1] == ' ' || finish[-1] == '\t')) --finish;
+            uint32_t off = text_used;
+            const uint32_t word_start = word_used;
+            esp_err_t ret = h.style == LyricsBodyStyle::Plain
+                ? lyrics_append_normalized_text(h.body, finish, doc.text_pool, size + 4U, &text_used, &off)
+                : lyrics_append_timed_body(h, finish, doc.text_pool, size + 4U, &text_used,
+                    doc.words, static_cast<uint32_t>(word_capacity), &word_used);
+            if (ret != ESP_OK) {
+                lyrics_document_release(&doc);
+                return ret;
             }
-            uint32_t timestamp = 0U;
-            if (lyrics_parse_timestamp_tag(cursor + 1, close, &timestamp)) {
-                if (timestamp_used < LYRICS_MAX_TIMESTAMPS_PER_TEXT_LINE) {
-                    timestamps[timestamp_used++] = timestamp;
-                }
-            }
-            cursor = close + 1;
-        }
-
-        if (timestamp_used > 0U) {
-            while (cursor < line_end && (*cursor == ' ' || *cursor == '\t')) {
-                ++cursor;
-            }
-            const char *text_end = line_end;
-            while (text_end > cursor && (text_end[-1] == ' ' || text_end[-1] == '\t')) {
-                --text_end;
-            }
-
-            uint32_t text_off = 0U;
-            const esp_err_t normalize_ret = lyrics_append_normalized_text(
-                cursor, text_end, text_pool, size + 4U, &text_used, &text_off);
-            if (normalize_ret != ESP_OK) {
-                heap_caps_free(rows);
-                heap_caps_free(text_pool);
-                return normalize_ret;
-            }
-
-            if (text_pool[text_off] == '\0') {
-                // 规范化后为空的歌词行不进入时间轴，避免列表出现空白占位。
-                text_used = text_off;
+            if (!doc.text_pool[off]) {
+                text_used = off; word_used = word_start;
             } else {
-                for (size_t i = 0U; i < timestamp_used && row_used < timestamp_count; ++i) {
-                    int64_t adjusted = static_cast<int64_t>(timestamps[i]) + global_offset_ms;
-                    if (adjusted < 0) adjusted = 0;
-                    if (adjusted > UINT32_MAX) adjusted = UINT32_MAX;
-                    rows[row_used].time_ms = static_cast<uint32_t>(adjusted);
-                    rows[row_used].text_off = text_off;
+                for (size_t i = 0; i < h.count; ++i) {
+                    const int64_t raw = static_cast<int64_t>(h.times[i]) + offset;
+                    const uint32_t adjusted = static_cast<uint32_t>(
+                        std::max<int64_t>(0, std::min<int64_t>(UINT32_MAX, raw)));
+                    doc.lines[row_used] = {adjusted, h.times[i], off, word_start,
+                                          word_used - word_start, row_used, h.duration};
                     ++row_used;
                 }
             }
         }
         p = lyrics_next_line(line_end, end);
     }
-
-    if (row_used == 0U) {
-        heap_caps_free(rows);
-        heap_caps_free(text_pool);
+    if (!row_used) {
+        lyrics_document_release(&doc);
         return ESP_ERR_NOT_FOUND;
     }
-
-    qsort(rows, row_used, sizeof(LyricsLineRow), lyrics_line_compare);
-
-    // 同一时间戳只保留最后一条，避免某些 LRC 重复标签让当前行来回抖动。
-    uint32_t compact = 0U;
-    for (uint32_t i = 0U; i < row_used; ++i) {
-        if (compact > 0U && rows[compact - 1U].time_ms == rows[i].time_ms) {
-            rows[compact - 1U] = rows[i];
+    qsort(doc.lines, row_used, sizeof(LyricsLineRow), lyrics_line_compare);
+    // Collapse identical repeated lyrics, but retain up to three distinct rows
+    // at the same timestamp in stable exporter order.
+    uint32_t kept = 0U, group_begin = 0U;
+    for (uint32_t i = 0; i < row_used; ++i) {
+        if (!kept || doc.lines[i].time_ms != doc.lines[kept-1U].time_ms) group_begin = kept;
+        if (kept - group_begin >= 1U + LYRICS_MAX_ALTERNATES) continue;
+        bool duplicate = false;
+        for (uint32_t j = group_begin; j < kept; ++j) {
+            if (!strcmp(doc.text_pool + doc.lines[i].text_off, doc.text_pool + doc.lines[j].text_off)) {
+                // Prefer timed version of the same text when it is present.
+                if (!doc.lines[j].word_count && doc.lines[i].word_count) doc.lines[j] = doc.lines[i];
+                duplicate = true;
+                break;
+            }
+        }
+        if (!duplicate) doc.lines[kept++] = doc.lines[i];
+    }
+    row_used = kept;
+    // Keep simultaneous alternatives as independent rows in one time group.
+    uint32_t groups = 1U;
+    for (uint32_t i = 1; i < row_used; ++i)
+        if (doc.lines[i].time_ms != doc.lines[i-1].time_ms) ++groups;
+    if (groups != row_used) {
+        doc.groups = static_cast<uint32_t *>(lyrics_psram_alloc(groups * sizeof(uint32_t)));
+        if (doc.groups) {
+            uint32_t group = 0;
+            for (uint32_t i = 0; i < row_used; ++i)
+                if (!i || doc.lines[i].time_ms != doc.lines[i-1].time_ms)
+                    doc.groups[group++] = i;
         } else {
-            rows[compact++] = rows[i];
+            // Memory pressure: keep first variant, drop optional alternatives.
+            uint32_t compact = 0;
+            for (uint32_t i = 0; i < row_used; ++i)
+                if (!compact || doc.lines[i].time_ms != doc.lines[compact-1].time_ms)
+                    doc.lines[compact++] = doc.lines[i];
+            row_used = compact;
         }
     }
-
-    out_document->lines = rows;
-    out_document->line_count = compact;
-    out_document->text_pool = text_pool;
-    out_document->text_pool_size = text_used;
+    doc.line_count = groups;
+    doc.row_count = row_used;
+    doc.word_count = word_used;
+    doc.text_pool_size = text_used;
+    if (!word_used) { heap_caps_free(doc.words); doc.words = nullptr; }
+    *out = doc;
     return ESP_OK;
+}
+
+static uint32_t lyrics_group_first(const LyricsDocument &doc, uint32_t index)
+{
+    return doc.groups ? doc.groups[index] : index;
+}
+
+static const LyricsLineRow &lyrics_group_row(const LyricsDocument &doc, uint32_t index)
+{
+    return doc.lines[lyrics_group_first(doc, index)];
+}
+
+static void lyrics_copy_utf8(char *dest, size_t capacity, const char *src)
+{
+    if (!capacity) return;
+    size_t n = std::min(strlen(src), capacity - 1U);
+    while (n && (static_cast<unsigned char>(src[n]) & 0xc0U) == 0x80U) --n;
+    memcpy(dest, src, n);
+    dest[n] = '\0';
+}
+
+static void lyrics_project_words(const LyricsDocument &doc, const LyricsLineRow &line,
+                                 uint64_t position_ms, LyricsWindowLine *dest)
+{
+    if (!doc.words || !line.word_count || line.word_start > doc.word_count ||
+        line.word_count > doc.word_count - line.word_start) return;
+    const uint32_t text_bytes = static_cast<uint32_t>(strlen(dest->text));
+    const int64_t origin = static_cast<int64_t>(line.raw_time_ms) + doc.offset_ms;
+    const uint64_t elapsed = origin < 0
+        ? std::min<uint64_t>(position_ms, UINT32_MAX) + static_cast<uint64_t>(-origin)
+        : position_ms >= static_cast<uint64_t>(origin) ? position_ms - origin : 0;
+    dest->word_timed = true;
+    for (uint32_t i = 0; i < line.word_count; ++i) {
+        const auto &word = doc.words[line.word_start + i];
+        if (word.start_ms > elapsed || word.begin_byte >= text_bytes) break;
+        const uint16_t begin = static_cast<uint16_t>(word.begin_byte);
+        const uint16_t finish = static_cast<uint16_t>(std::min(word.end_byte, text_bytes));
+        if (word.end_ms == LYRICS_UNKNOWN_END || word.end_ms <= elapsed ||
+            word.end_ms == word.start_ms) {
+            dest->completed_utf8_bytes = finish;
+            continue;
+        }
+        dest->active_word_begin = begin;
+        dest->active_word_end = finish;
+        dest->active_word_progress_permille = static_cast<uint16_t>(
+            (elapsed - word.start_ms) * 1000ULL / (word.end_ms - word.start_ms));
+        break;
+    }
 }
 
 static esp_err_t lyrics_parse_lrc(char *data, size_t size, LyricsDocument *out_document)
@@ -856,14 +1097,43 @@ static esp_err_t lyrics_parse_lrc(char *data, size_t size, LyricsDocument *out_d
             data + detected.bom_bytes, size - detected.bom_bytes, out_document);
     }
 
-    char *utf8 = nullptr;
+    // TextEncoding's generic converter can fall back to internal RAM. Lyrics
+    // are optional, so convert into an exact-size PSRAM-only buffer instead.
+    const auto *source = reinterpret_cast<const uint8_t *>(data);
     size_t utf8_size = 0U;
-    ret = TextEncoding::convert_to_utf8(
-        reinterpret_cast<const uint8_t *>(data), size, &utf8, &utf8_size, nullptr);
-    if (ret != ESP_OK) {
-        return ret;
+    for (size_t pos = detected.bom_bytes; pos < size;) {
+        uint32_t cp = 0U;
+        size_t used = 0U;
+        char bytes[4] = {};
+        if (TextEncoding::decode_one(detected.encoding, source, size, pos, &cp, &used)
+                != TextEncoding::DecodeResult::Ok || !used) return ESP_ERR_INVALID_RESPONSE;
+        const size_t n = TextEncoding::encode_utf8(cp, bytes);
+        if (!n || utf8_size > 3U * LYRICS_FILE_MAX_BYTES - n) return ESP_ERR_INVALID_SIZE;
+        utf8_size += n;
+        pos += used;
     }
-
+    char *utf8 = static_cast<char *>(lyrics_psram_alloc(utf8_size + 1U));
+    if (!utf8) return ESP_ERR_NO_MEM;
+    size_t write = 0;
+    for (size_t pos = detected.bom_bytes; pos < size;) {
+        uint32_t cp = 0U;
+        size_t used = 0U;
+        char bytes[4] = {};
+        if (TextEncoding::decode_one(detected.encoding, source, size, pos, &cp, &used)
+                != TextEncoding::DecodeResult::Ok || !used) {
+            heap_caps_free(utf8);
+            return ESP_ERR_INVALID_RESPONSE;
+        }
+        const size_t n = TextEncoding::encode_utf8(cp, bytes);
+        if (!n || n > utf8_size - write) {
+            heap_caps_free(utf8);
+            return ESP_ERR_INVALID_SIZE;
+        }
+        memcpy(utf8 + write, bytes, n);
+        write += n;
+        pos += used;
+    }
+    utf8[write] = '\0';
     ESP_LOGI(TAG, "LRC编码转换：%s -> UTF-8，source=%uB utf8=%uB",
         TextEncoding::encoding_name(detected.encoding),
         static_cast<unsigned>(size), static_cast<unsigned>(utf8_size));
@@ -891,45 +1161,44 @@ static void lyrics_task(void *arg)
         lyrics_mark_loading(request);
 
         char path[512] = {};
-        if (!lyrics_copy_external_lrc_path(request, path, sizeof(path))) {
-            ESP_LOGI(TAG, "当前曲没有 External Synced LRC：track=%lu generation=%lu",
-                static_cast<unsigned long>(request.track_index),
-                static_cast<unsigned long>(request.catalog_generation));
-            lyrics_publish_state(request, LyricsLoadState::NoLyrics, ESP_ERR_NOT_FOUND, nullptr);
-            continue;
-        }
-
-        ESP_LOGI(TAG, "开始读取 LRC：track=%lu path=%s",
-            static_cast<unsigned long>(request.track_index), path);
-
-        char *file_data = nullptr;
-        size_t file_size = 0U;
-        esp_err_t ret = request.is_nas
-            ? lyrics_read_nas_lrc(request, path, &file_data, &file_size)
-            : lyrics_read_file(request, path, &file_data, &file_size);
-        if (ret != ESP_OK) {
-            if (ret != ESP_ERR_INVALID_STATE) {
-                ESP_LOGW(TAG, "LRC 读取失败：track=%lu err=%s",
-                    static_cast<unsigned long>(request.track_index), esp_err_to_name(ret));
-                lyrics_publish_state(request, LyricsLoadState::Failed, ret, nullptr);
-            }
-            heap_caps_free(file_data);
-            continue;
-        }
-
         LyricsDocument parsed = {};
-        ret = lyrics_parse_lrc(file_data, file_size, &parsed);
-        heap_caps_free(file_data);
-        if (ret == ESP_ERR_NOT_SUPPORTED) {
-            ESP_LOGW(TAG, "LRC 编码暂不支持：track=%lu；支持 UTF-8/UTF-16(BOM)/GBK",
-                static_cast<unsigned long>(request.track_index));
-            lyrics_publish_state(request, LyricsLoadState::Unsupported, ret, nullptr);
+        esp_err_t ret = ESP_ERR_NOT_FOUND;
+        esp_err_t last_error = ESP_ERR_NOT_FOUND;
+        // Prefer editable rich local files; retain the indexed LRC and basename
+        // LRC as fallbacks. NAS continues using its indexed external locator.
+        static constexpr const char *extensions[] = {".eslrc", ".yrc", ".qrc", nullptr, ".lrc"};
+        for (const char *extension : extensions) {
+            if (!lyrics_request_is_latest(request.request_id)) {
+                ret = ESP_ERR_INVALID_STATE;
+                break;
+            }
+            if (request.is_nas && extension) continue;
+            const bool found = extension
+                ? lyrics_copy_sibling_path(request, extension, path, sizeof(path))
+                : lyrics_copy_external_lrc_path(request, path, sizeof(path));
+            if (!found) continue;
+            char *file_data = nullptr;
+            size_t file_size = 0U;
+            ret = request.is_nas
+                ? lyrics_read_nas_lrc(request, path, &file_data, &file_size)
+                : lyrics_read_file(request, path, &file_data, &file_size);
+            if (ret == ESP_OK) ret = lyrics_parse_lrc(file_data, file_size, &parsed);
+            heap_caps_free(file_data);
+            if (ret == ESP_OK || ret == ESP_ERR_INVALID_STATE) break;
+            if (ret != ESP_ERR_NOT_FOUND) {
+                last_error = ret;
+                ESP_LOGW(TAG, "歌词候选读取/解析失败，尝试后备：%s err=%s", path, esp_err_to_name(ret));
+            }
+        }
+        if (!lyrics_request_is_latest(request.request_id)) {
+            lyrics_document_release(&parsed);
             continue;
         }
         if (ret != ESP_OK) {
-            const LyricsLoadState state = ret == ESP_ERR_NOT_FOUND ? LyricsLoadState::NoLyrics : LyricsLoadState::Failed;
-            ESP_LOGW(TAG, "LRC 解析失败：track=%lu err=%s",
-                static_cast<unsigned long>(request.track_index), esp_err_to_name(ret));
+            if (ret == ESP_ERR_INVALID_STATE) continue;
+            if (last_error != ESP_ERR_NOT_FOUND) ret = last_error;
+            const LyricsLoadState state = ret == ESP_ERR_NOT_FOUND ? LyricsLoadState::NoLyrics :
+                ret == ESP_ERR_NOT_SUPPORTED ? LyricsLoadState::Unsupported : LyricsLoadState::Failed;
             lyrics_publish_state(request, state, ret, nullptr);
             continue;
         }
@@ -939,11 +1208,13 @@ static void lyrics_task(void *arg)
         parsed.is_nas = request.is_nas;
         const uint32_t line_count = parsed.line_count;
         const uint32_t pool_size = parsed.text_pool_size;
+        const uint32_t word_count = parsed.word_count;
+        const uint32_t row_count = parsed.row_count;
         lyrics_publish_state(request, LyricsLoadState::Ready, ESP_OK, &parsed);
-        ESP_LOGI(TAG, "LRC 已就绪：track=%lu lines=%lu text_pool=%luB",
+        ESP_LOGI(TAG, "歌词已就绪：track=%lu lines=%lu rows=%lu words=%lu text_pool=%luB path=%s",
             static_cast<unsigned long>(request.track_index),
-            static_cast<unsigned long>(line_count),
-            static_cast<unsigned long>(pool_size));
+            static_cast<unsigned long>(line_count), static_cast<unsigned long>(row_count),
+            static_cast<unsigned long>(word_count), static_cast<unsigned long>(pool_size), path);
     }
 }
 
@@ -1094,7 +1365,7 @@ bool lyrics_service_request_track(uint32_t track_index)
     return xQueueOverwrite(g_queue, &request) == pdPASS;
 }
 
-bool lyrics_service_get_window(uint32_t track_index, uint64_t position_ms, LyricsWindowSnapshot *out_snapshot)
+bool lyrics_service_get_window(uint32_t track_index, uint64_t position_ms, LyricsWindowSnapshot *out_snapshot, uint8_t variant)
 {
     if (!g_ready || g_mutex == nullptr || out_snapshot == nullptr) {
         return false;
@@ -1126,7 +1397,7 @@ bool lyrics_service_get_window(uint32_t track_index, uint64_t position_ms, Lyric
     uint32_t high = g_document.line_count;
     while (low < high) {
         const uint32_t mid = low + (high - low) / 2U;
-        if (static_cast<uint64_t>(g_document.lines[mid].time_ms) <= position_ms) {
+        if (static_cast<uint64_t>(lyrics_group_row(g_document, mid).time_ms) <= position_ms) {
             low = mid + 1U;
         } else {
             high = mid;
@@ -1147,14 +1418,31 @@ bool lyrics_service_get_window(uint32_t track_index, uint64_t position_ms, Lyric
         }
         const uint32_t line_index = static_cast<uint32_t>(line_index_signed);
         LyricsWindowLine &dest = out_snapshot->lines[slot];
-        const LyricsLineRow &source = g_document.lines[line_index];
+        const uint32_t first = lyrics_group_first(g_document, line_index);
+        const uint32_t next = line_index + 1U < g_document.line_count
+            ? lyrics_group_first(g_document, line_index + 1U) : g_document.row_count;
+        const uint32_t variants = std::min<uint32_t>(next - first, 1U + LYRICS_MAX_ALTERNATES);
+        const LyricsLineRow &source = g_document.lines[first + (variant < variants ? variant : 0U)];
         dest.valid = true;
         dest.current = line_index == current;
         dest.time_ms = source.time_ms;
-        const char *text = lyrics_document_text(g_document, source.text_off);
-        snprintf(dest.text, sizeof(dest.text), "%s", text);
+        if (source.duration_ms != LYRICS_UNKNOWN_END) {
+            const int64_t end_ms = static_cast<int64_t>(source.raw_time_ms) +
+                g_document.offset_ms + source.duration_ms;
+            dest.end_ms = static_cast<uint32_t>(std::max<int64_t>(0, std::min<int64_t>(UINT32_MAX, end_ms)));
+            dest.has_explicit_end = true;
+        } else if (line_index + 1U < g_document.line_count) {
+            dest.end_ms = lyrics_group_row(g_document, line_index + 1U).time_ms;
+        }
+        lyrics_copy_utf8(dest.text, sizeof(dest.text),
+                         lyrics_document_text(g_document, source.text_off));
+        if (dest.current) {
+            lyrics_project_words(g_document, source, position_ms, &dest);
+            out_snapshot->alternate_count = static_cast<uint8_t>(variants - 1U);
+        }
     }
 
     xSemaphoreGive(g_mutex);
     return true;
 }
+
