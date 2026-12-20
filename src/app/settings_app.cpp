@@ -127,6 +127,8 @@ static bool g_usb_return_safe_ui = false;
 static lv_obj_t *g_usb_overlay = nullptr;
 static lv_obj_t *g_nas_pair_overlay = nullptr;
 static lv_obj_t *g_usb_overlay_status = nullptr;
+static lv_obj_t *g_usb_overlay_speed = nullptr;
+static uint32_t g_usb_overlay_speed_mbps = 0U;
 static lv_obj_t *g_usb_overlay_action = nullptr;
 
 static lv_obj_t *g_root = nullptr;
@@ -1175,6 +1177,16 @@ static bool show_usb_runtime_overlay()
         lv_obj_align(title, LV_ALIGN_CENTER, 0, -54);
     }
 
+    // Use the built-in ASCII font; available even when the TF card is unmounted.
+    g_usb_overlay_speed_mbps = 0U;
+    g_usb_overlay_speed = lv_label_create(g_usb_overlay);
+    if (g_usb_overlay_speed != nullptr) {
+        lv_label_set_text(g_usb_overlay_speed, "USB --");
+        lv_obj_set_style_text_font(g_usb_overlay_speed, lv_font_default(), 0);
+        lv_obj_set_style_text_color(g_usb_overlay_speed, lv_color_hex(0x79B9FF), 0);
+        lv_obj_align(g_usb_overlay_speed, LV_ALIGN_CENTER, 0, -106);
+    }
+
     g_usb_overlay_status = lv_label_create(g_usb_overlay);
     if (g_usb_overlay_status != nullptr) {
         lv_label_set_text(g_usb_overlay_status, "存储卡开启");
@@ -1321,6 +1333,8 @@ static void usb_runtime_overlay_destroy()
     }
     g_usb_overlay = nullptr;
     g_usb_overlay_status = nullptr;
+    g_usb_overlay_speed = nullptr;
+    g_usb_overlay_speed_mbps = 0U;
     g_usb_overlay_action = nullptr;
     g_usb_return_safe_ui = false;
     lvgl_port_unlock();
@@ -1345,6 +1359,20 @@ static void usb_runtime_overlay_set_service_ready()
     }
     g_usb_return_safe_ui = false;
     lvgl_port_unlock();
+}
+
+// Called only by the LVGL refresh timer, not by the TinyUSB callback/task.
+static void usb_runtime_overlay_refresh_speed()
+{
+    if (g_usb_overlay_speed == nullptr || !lv_obj_is_valid(g_usb_overlay_speed)) return;
+    // Hide during TF/catalog recovery so a multi-line summary retains its space.
+    set_visible(g_usb_overlay_speed, usb_storage_service_is_active());
+    const uint32_t mbps = usb_storage_service_connected_speed_mbps();
+    if (mbps == g_usb_overlay_speed_mbps) return;
+    g_usb_overlay_speed_mbps = mbps;
+    lv_label_set_text(g_usb_overlay_speed, mbps == 480U ? "USB HS 480 Mbps" :
+        mbps == 12U ? "USB FS 12 Mbps" : "USB --");
+    lv_obj_invalidate(g_usb_overlay_speed);
 }
 
 static void usb_runtime_overlay_refresh_return_action()
@@ -1637,7 +1665,8 @@ static void usb_tf_runtime_return_task(void *)
     usb_storage_service_finish_runtime_return(true);
     g_usb_transition_pending = false;
     usb_runtime_overlay_destroy();
-    ESP_LOGI(TAG, "USB MSC热归还完成：/sdcard 已恢复，USB目标=原生串口，Catalog generation=%lu tracks=%u",
+    ESP_LOGI(TAG, "USB MSC热归还完成：/sdcard 已恢复，USB目标=原生串口，last_link=%lu Mbps，Catalog generation=%lu tracks=%u",
+        static_cast<unsigned long>(usb_storage_service_last_speed_mbps()),
         static_cast<unsigned long>(media_catalog_v2_generation()),
         static_cast<unsigned>(media_library_get_count()));
     vTaskDelete(nullptr);
@@ -2999,6 +3028,7 @@ static void refresh_timer_cb(lv_timer_t *timer)
         app_launcher_overlay_is_visible()) return;
 
     if (g_usb_overlay != nullptr && lv_obj_is_valid(g_usb_overlay)) {
+        usb_runtime_overlay_refresh_speed();
         usb_runtime_overlay_refresh_return_action();
 
         // V3.5：只在 MSC storage 明确切回 owner=APP 后自动归还。

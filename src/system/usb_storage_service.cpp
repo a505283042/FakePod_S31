@@ -2,6 +2,9 @@
 
 #include <stdint.h>
 #include <stdlib.h>
+#include <atomic>
+
+#include "sdkconfig.h"
 
 #include "driver/sdmmc_host.h"
 #include "driver/gpio.h"
@@ -11,11 +14,23 @@
 #include "sdmmc_cmd.h"
 #include "tinyusb.h"
 #include "tinyusb_default_config.h"
-#include "tinyusb_cdc_acm.h"
 #include "tinyusb_msc.h"
 #include "tusb.h"
 
 #include "board_pins.h"
+
+// This hardware branch must never silently inherit the old S3/MSC+CDC config.
+// esp_tinyusb 3.0.1 supplies native HS (512 B) and FS (64 B) MSC descriptors.
+#if !CONFIG_IDF_TARGET_ESP32S31 || !TUD_OPT_HIGH_SPEED
+#error "DUAL.4 requires ESP32-S31 Native USB High-Speed"
+#endif
+#if !CONFIG_TINYUSB_MSC_ENABLED || CONFIG_TINYUSB_CDC_ENABLED || (CFG_TUD_MSC != 1) || CFG_TUD_CDC || \
+    CFG_TUD_MTP || CFG_TUD_HID || CFG_TUD_MIDI || CFG_TUD_VENDOR || CFG_TUD_ECM_RNDIS || \
+    CFG_TUD_NCM || CFG_TUD_DFU || CFG_TUD_DFU_RUNTIME || CFG_TUD_BTH
+#error "DUAL.4 requires TinyUSB MSC-only; regenerate sdkconfig.fakepod_s31_dual_hs_msc"
+#endif
+static_assert(CONFIG_TINYUSB_MSC_BUFSIZE >= 512 && CONFIG_TINYUSB_MSC_BUFSIZE % 512 == 0,
+    "MSC FIFO must be aligned to 512-byte sectors/HS Bulk packets");
 
 namespace {
 
@@ -26,7 +41,6 @@ static sdmmc_host_t g_host = {};
 static bool g_host_initialized = false;
 static tinyusb_msc_storage_handle_t g_storage = nullptr;
 static bool g_tinyusb_installed = false;
-static bool g_cdc_initialized = false;
 static bool g_active = false;
 // R7 keeps SEL low during reset; only an active MSC session needs USB OTG.
 static bool g_selector_initialized = false;
@@ -35,6 +49,8 @@ static constexpr uint32_t kUsbDisconnectMs = 120U;
 static volatile bool g_runtime_transitioning = false;
 static volatile bool g_host_seen = false;
 static volatile bool g_host_attached = false;
+// Keep the last real enumeration speed for diagnostics after native serial returns.
+static std::atomic<uint32_t> g_last_link_speed_mbps{0U};
 static volatile bool g_host_ejected = false;
 static volatile bool g_auto_return_requested = false;
 static TickType_t g_service_start_tick = 0;
@@ -111,13 +127,20 @@ static void tinyusb_device_event_cb(tinyusb_event_t *event, void *)
     if (event == nullptr) return;
 
     switch (event->id) {
-        case TINYUSB_EVENT_ATTACHED:
+        case TINYUSB_EVENT_ATTACHED: {
+            // Attach is emitted by esp_tinyusb's tud_mount_cb(), after enumeration.
+            const auto speed = tud_speed_get();
+            const uint32_t mbps = speed == TUSB_SPEED_HIGH ? 480U :
+                speed == TUSB_SPEED_FULL ? 12U : 0U;
+            g_last_link_speed_mbps.store(mbps, std::memory_order_relaxed);
             g_host_seen = true;
             g_host_attached = true;
             g_host_ejected = false;
             g_host_release_tick = 0;
-            ESP_LOGI(TAG, "USB Host已连接并完成配置");
+            ESP_LOGI(TAG, "USB Host已连接并完成配置：link=%lu Mbps",
+                static_cast<unsigned long>(mbps));
             break;
+        }
         case TINYUSB_EVENT_DETACHED:
             g_host_seen = true;
             g_host_attached = false;
@@ -168,28 +191,6 @@ static void storage_event_cb(
     }
 }
 
-static esp_err_t ensure_tinyusb_cdc()
-{
-    if (!g_tinyusb_installed) return ESP_ERR_INVALID_STATE;
-
-    if (!g_cdc_initialized) {
-        tinyusb_config_cdcacm_t cdc_cfg = {};
-        cdc_cfg.cdc_port = TINYUSB_CDC_ACM_0;
-
-        const esp_err_t cdc_ret = tinyusb_cdcacm_init(&cdc_cfg);
-        if (cdc_ret != ESP_OK) {
-            ESP_LOGE(TAG, "TinyUSB CDC初始化失败：%s", esp_err_to_name(cdc_ret));
-            return cdc_ret;
-        }
-        g_cdc_initialized = true;
-    }
-
-    // Keep the native ESP-IDF console untouched. esp_tinyusb 3.0.1
-    // tinyusb_console_deinit() reopens /dev/uart/<n>, not the USB Serial/JTAG VFS.
-    // Redirecting stdio during MSC could permanently lose native serial logging.
-    return ESP_OK;
-}
-
 static esp_err_t set_data_route(bool data)
 {
     const gpio_num_t pin = static_cast<gpio_num_t>(FAKEPOD_USB_SELECT);
@@ -221,11 +222,6 @@ static esp_err_t set_data_route(bool data)
 static esp_err_t uninstall_tinyusb_profile()
 {
     if (!g_tinyusb_installed) return ESP_OK;
-    if (g_cdc_initialized) {
-        const esp_err_t ret = tinyusb_cdcacm_deinit(TINYUSB_CDC_ACM_0);
-        if (ret != ESP_OK) return ret;
-        g_cdc_initialized = false;
-    }
     const esp_err_t ret = tinyusb_driver_uninstall();
     if (ret != ESP_OK) return ret;
     g_tinyusb_installed = false;
@@ -235,14 +231,18 @@ static esp_err_t uninstall_tinyusb_profile()
 static esp_err_t install_tinyusb_msc()
 {
     if (g_tinyusb_installed) return ESP_ERR_INVALID_STATE;
-    tinyusb_config_t tusb_cfg = TINYUSB_DEFAULT_CONFIG(tinyusb_device_event_cb);
-    esp_err_t ret = tinyusb_driver_install(&tusb_cfg);
+    // Single native HS OTG port; the driver chooses S31's UTMI PHY and uses
+    // its official HS/FS MSC-only descriptors. No CDC and no console redirect.
+    tinyusb_config_t tusb_cfg = TINYUSB_CONFIG_HIGH_SPEED(tinyusb_device_event_cb, nullptr);
+    ESP_LOGI(TAG, "S31 Native HS MSC-only：FIFO=%uB，HS/FS Bulk=512/64B",
+        static_cast<unsigned>(CONFIG_TINYUSB_MSC_BUFSIZE));
+    const esp_err_t ret = tinyusb_driver_install(&tusb_cfg);
     if (ret != ESP_OK) {
-        ESP_LOGE(TAG, "TinyUSB MSC+CDC安装失败：%s", esp_err_to_name(ret));
+        ESP_LOGE(TAG, "TinyUSB HS MSC安装失败：%s", esp_err_to_name(ret));
         return ret;
     }
     g_tinyusb_installed = true;
-    return ensure_tinyusb_cdc();
+    return ESP_OK;
 }
 
 // Call only after MSC storage/LUN is removed (or before exposing it to the host).
@@ -313,6 +313,7 @@ esp_err_t usb_storage_service_start()
     g_auto_return_requested = false;
     g_service_start_tick = 0;
     g_host_release_tick = 0;
+    g_last_link_speed_mbps.store(0U, std::memory_order_relaxed);
 
     ret = raw_sd_init();
     if (ret != ESP_OK) return ret;
@@ -325,7 +326,7 @@ esp_err_t usb_storage_service_start()
     storage_cfg.medium.card = g_card;
 
     // MSC storage needs a contiguous DMA object.
-    // Keep the standard TinyUSB allocation; the project MSC FIFO is configured to 4096B.
+    // Preserve the standard S31 baseline (8192B FIFO); tune only after measurement.
     ret = tinyusb_msc_new_storage_sdmmc(&storage_cfg, &g_storage);
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "创建SDMMC MSC存储失败：%s", esp_err_to_name(ret));
@@ -358,13 +359,14 @@ esp_err_t usb_storage_service_start()
     g_auto_return_requested = false;
     g_host_release_tick = 0;
     g_service_start_tick = xTaskGetTickCount();
+    g_last_link_speed_mbps.store(0U, std::memory_order_relaxed);
     g_active = true;
     if (!tud_connect()) {
         g_active = false;
         ret = ESP_FAIL;
         goto fail;
     }
-    ESP_LOGI(TAG, "FakePod USB服务已启动：GPIO1=高，TF=MSC；原生控制台保持不变");
+    ESP_LOGI(TAG, "FakePod USB服务已启动：GPIO1=高，TF=HS MSC-only；等待Host协商");
     return ESP_OK;
 
 fail:
@@ -395,7 +397,7 @@ esp_err_t usb_storage_service_stop()
     g_auto_return_requested = false;
 
     // The LUN has been safely removed. Tear down TinyUSB and restore the
-    // native USB Serial/JTAG port; never keep an idle CDC-only profile.
+    // native USB Serial/JTAG port; no resident TinyUSB profile.
     const esp_err_t usb_ret = restore_serial_route();
     if (usb_ret != ESP_OK) {
         // TF ownership is already released. Do not block VFS recovery just
@@ -409,13 +411,24 @@ esp_err_t usb_storage_service_stop()
     g_host_ejected = false;
     g_service_start_tick = 0;
     g_host_release_tick = 0;
-    ESP_LOGI(TAG, "USB MSC服务已停止：raw SDMMC已释放，等待普通VFS重新挂载");
+    ESP_LOGI(TAG, "USB MSC服务已停止：raw SDMMC已释放，last_link=%lu Mbps，等待普通VFS重新挂载",
+        static_cast<unsigned long>(usb_storage_service_last_speed_mbps()));
     return ESP_OK;
 }
 
 bool usb_storage_service_is_active()
 {
     return g_active;
+}
+
+uint32_t usb_storage_service_last_speed_mbps()
+{
+    return g_last_link_speed_mbps.load(std::memory_order_relaxed);
+}
+
+uint32_t usb_storage_service_connected_speed_mbps()
+{
+    return g_active && g_host_attached ? usb_storage_service_last_speed_mbps() : 0U;
 }
 
 bool usb_storage_service_auto_return_requested()
