@@ -1395,13 +1395,13 @@ static void usb_runtime_overlay_refresh_return_action()
         return;
     }
 
-    // 手动“恢复”始终保留作兜底；正常 V3.5 路径会在 owner=APP 后自动启动归还。
+    // 手动“恢复”始终保留作兜底；owner=APP或已确认稳定断开会自动启动归还。
     set_visible(g_usb_overlay_action, true);
 
     const bool safe_to_return = usb_storage_service_host_safe_to_return();
     if (safe_to_return && !g_usb_return_safe_ui) {
         if (g_usb_overlay_status != nullptr && lv_obj_is_valid(g_usb_overlay_status)) {
-            lv_label_set_text(g_usb_overlay_status, "安全弹出\n可恢复");
+            lv_label_set_text(g_usb_overlay_status, "USB已释放\n可恢复");
             lv_obj_set_style_text_color(g_usb_overlay_status, lv_color_hex(0xA9D6B4), 0);
             lv_obj_invalidate(g_usb_overlay_status);
         }
@@ -1503,7 +1503,7 @@ static void usb_tf_runtime_enter_task(void *)
     storage_exclusive = false;
     usb_storage_service_finish_runtime_transition();
     usb_runtime_overlay_set_service_ready();
-    ESP_LOGI(TAG, "USB MSC V3.5热切换完成：TF owner=TinyUSB MSC；Windows安全弹出后将按owner=APP自动归还");
+    ESP_LOGI(TAG, "USB MSC热切换完成：TF owner=TinyUSB MSC；owner=APP或稳定Host断开后自动归还");
     vTaskDelete(nullptr);
     return;
 
@@ -1584,7 +1584,7 @@ static void usb_tf_runtime_return_task(void *)
     char *preferred_track_path = usb_tf_copy_selected_track_path();
     usb_runtime_overlay_set_status("恢复存储卡", 0xC7D5E8);
 
-    // 正常 V3.5 路径由 MSC owner=APP 自动进入；手动按钮只作为兜底。
+    // owner=APP优先、稳定Host断开作为后备；手动按钮只作为兜底。
     // 先让 deferred writes 落盘并删除 LUN，再停止 OTG MSC 服务，
     // 最后把同一张卡交回 FakePod VFS；两个 TF owner 在任何时刻都不会并存。
     const esp_err_t stop_ret = usb_storage_service_stop();
@@ -1691,7 +1691,7 @@ static bool usb_tf_storage_start_return(bool user_confirmed_eject, bool automati
     if (!usb_storage_service_begin_runtime_return(user_confirmed_eject)) return false;
 
     if (g_usb_overlay_status != nullptr && lv_obj_is_valid(g_usb_overlay_status)) {
-        lv_label_set_text(g_usb_overlay_status, automatic ? "安全弹出\n恢复存储卡" : "恢复存储卡");
+        lv_label_set_text(g_usb_overlay_status, automatic ? "USB已释放\n恢复存储卡" : "恢复存储卡");
         lv_obj_set_style_text_color(g_usb_overlay_status, lv_color_hex(0xA9D6B4), 0);
         lv_obj_invalidate(g_usb_overlay_status);
     }
@@ -1712,12 +1712,12 @@ static bool usb_tf_storage_start_return(bool user_confirmed_eject, bool automati
         if (g_usb_overlay_action != nullptr && lv_obj_is_valid(g_usb_overlay_action)) {
             set_visible(g_usb_overlay_action, true);
         }
-        ESP_LOGE(TAG, "USB MSC V3.5归还任务创建失败；保留手动恢复入口");
+        ESP_LOGE(TAG, "USB MSC归还任务创建失败；保留释放证据，1秒后自动重试");
         return false;
     }
 
     ESP_LOGI(TAG, "%s", automatic
-        ? "USB MSC检测到owner=APP：自动开始热归还"
+        ? "USB MSC检测到Host已释放：自动开始热归还"
         : "USB MSC用户确认安全弹出：开始手动热归还");
     return true;
 }
@@ -1726,7 +1726,7 @@ static void usb_tf_storage_return_click_cb(lv_event_t *event)
 {
     if (!click_is_valid(event)) return;
 
-    // 手动按钮继续作为兜底：正常 V3.5 路径由 Windows 安全弹出后的 owner=APP 自动归还。
+    // 手动按钮继续作为兜底；优先owner=APP或稳定Host断开自动归还。
     if (!usb_tf_storage_start_return(true, false)) {
         ESP_LOGW(TAG, "USB MSC正在切换中，暂不能热归还");
     }
@@ -3053,8 +3053,8 @@ static void refresh_timer_cb(lv_timer_t *timer)
         usb_runtime_overlay_refresh_speed();
         usb_runtime_overlay_refresh_return_action();
 
-        // V3.5：只在 MSC storage 明确切回 owner=APP 后自动归还。
-        // 不使用 USB DETACHED，避免首次 TinyUSB 重枚举时的短暂断开误触发。
+        // 优先MSC owner=APP；已枚举Host持续断开并确认未重新配置后也可归还。
+        // 释放证据由USB服务防抖、重连撤销和失败重试。
         if (usb_storage_service_auto_return_requested()) {
             (void)usb_tf_storage_start_return(false, true);
             return;

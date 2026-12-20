@@ -4,7 +4,9 @@
 
 以 460×460 AMOLED 圆角屏为核心，全部操作围绕触摸、两个实体键、体感手势完成。
 
-固件版本单一入口见 [src/system/app_build_info.h](src/system/app_build_info.h)，当前为 **R149.5-A2DP**。
+固件版本单一入口见 [src/system/app_build_info.h](src/system/app_build_info.h)，当前为 **R149.6-A2DP**。
+
+**R149.6-A2DP USB 自动归还：** 优先使用 MSC owner=APP (250 ms)，兼容已完成枚举的 Host 持续断开且未重新配置 (3 s)，重连取消；自动归还失败后保留释放证据并限频重试。先停止 USB 输入、确认延迟写入完成、删除 LUN，再重新挂载 TF；电脑必须先安全弹出 U 盘。
 
 **R149.5-A2DP USB：** 保留原 A2DP AAC/SBC、BLE 和手机封面/歌词等功能；采用 S31 原生 HS MSC-only，与 DUAL.4 共用 TF 安全交接、8 KiB FIFO、40MHz/4-bit SDMMC 和实际协商速率诊断。旧单 DAC 板保持 Type-C 正反插，不使用 GPIO1。安全弹出后停止 OTG，不保留 CDC COM；需要串口/下载时反插至原生 USB Serial/JTAG。新构建配置为 `sdkconfig.fakepod_s31_bt_native_hs_msc`，继续使用 `sdkconfig.bluetooth.defaults`。
 
