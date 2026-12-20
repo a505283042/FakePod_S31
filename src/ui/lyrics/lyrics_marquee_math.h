@@ -12,8 +12,8 @@ inline LyricsMarqueeFrame lyrics_marquee_frame(int32_t width, int32_t viewport,
     uint32_t start, uint32_t end, uint64_t track_end)
 {
     LyricsMarqueeFrame f{};
-    f.highlight = word_timed ? std::clamp(highlight, 0, width) : width;
-    const int32_t overflow = std::max(0, width - viewport);
+    f.highlight = word_timed ? std::clamp<int32_t>(highlight, 0, width) : width;
+    const int32_t overflow = std::max<int32_t>(0, width - viewport);
     if (!timed || !overflow || position <= start) return f;
     uint64_t stop = end == UINT32_MAX ? track_end : end;
     if (track_end > start && stop > track_end) stop = track_end;
@@ -25,12 +25,12 @@ inline LyricsMarqueeFrame lyrics_marquee_frame(int32_t width, int32_t viewport,
     // Word timing drives reading position. A final time-based ramp guarantees
     // the tail is visible even when a held note or sparse word tags lag behind.
     if (word_timed) {
-        const int32_t by_word = int32_t(int64_t(overflow) * f.highlight / std::max(1, width));
+        const int32_t by_word = int32_t(int64_t(overflow) * f.highlight / std::max<int32_t>(1, width));
         const uint64_t ramp = deadline * 3 / 4;
         const int32_t by_time = elapsed > ramp ?
             int32_t(uint64_t(overflow) * (elapsed - ramp) / (deadline - ramp)) : 0;
-        const int32_t follow = std::max(0, f.highlight - viewport * 3 / 4);
-        f.offset = std::clamp(std::max({by_word, by_time, follow}), 0, overflow);
+        const int32_t follow = std::max<int32_t>(0, f.highlight - viewport * 3 / 4);
+        f.offset = std::clamp<int32_t>(std::max<int32_t>({by_word, by_time, follow}), 0, overflow);
     } else {
         f.offset = int32_t(uint64_t(overflow) * elapsed / deadline);
     }

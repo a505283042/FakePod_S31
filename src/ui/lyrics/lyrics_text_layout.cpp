@@ -6,6 +6,8 @@
 #include "font/font_manager.h"
 #include "lyrics_service.h"
 #include "lvgl.h"
+// LVGL 9.2 把 lv_area_intersect 收进了 private 头，公开头里不再声明。
+#include "misc/lv_area_private.h"
 
 namespace {
 
@@ -372,10 +374,10 @@ void marquee_draw(lv_event_t *event)
     lv_area_t clip;
     if (!lv_area_intersect(&clip, &viewport, &saved)) return;
     const int32_t vw = lv_area_get_width(&viewport);
-    const int32_t x = viewport.x1 + std::max(0, (vw - s->width) / 2) - s->offset;
-    const int32_t y = viewport.y1 + std::max(0, (lv_area_get_height(&viewport) -
+    const int32_t x = viewport.x1 + std::max<int32_t>(0, (vw - s->width) / 2) - s->offset;
+    const int32_t y = viewport.y1 + std::max<int32_t>(0, (lv_area_get_height(&viewport) -
         int32_t(s->font->line_height)) / 2);
-    const lv_area_t area = {x, y, x + std::max(1, s->width) - 1, y + s->font->line_height - 1};
+    const lv_area_t area = {x, y, x + std::max<int32_t>(1, s->width) - 1, y + s->font->line_height - 1};
     if (!lv_area_intersect(&clip, &clip, &area)) return;
     lv_draw_label_dsc_t dsc;
     lv_draw_label_dsc_init(&dsc);
@@ -406,7 +408,7 @@ static bool marquee_update_text(LyricsMarquee &s, const char *text)
 {
     if (!s.obj) return false;
     const auto *font = lv_obj_get_style_text_font(s.obj, LV_PART_MAIN);
-    const int32_t viewport = std::max(1, lv_obj_get_width(s.obj) - 2*kMarqueeInset);
+    const int32_t viewport = std::max<int32_t>(1, lv_obj_get_width(s.obj) - 2*kMarqueeInset);
     char normalized[sizeof(s.text)] = {};
     size_t n = std::min(strlen(text), sizeof(normalized)-1);
     while (n && (static_cast<unsigned char>(text[n]) & 0xc0U) == 0x80U) --n;
