@@ -9,6 +9,7 @@
 
 #include "app_diag_config.h"
 #include "artwork_loader.h"
+#include "audio_service.h"
 #include "artwork_source_context.h"
 #include "nas_library_source.h"
 #include "fallback_cover_images.h"
@@ -48,6 +49,9 @@ static lv_obj_t *g_container = nullptr;
 static lv_obj_t *g_image = nullptr;
 static lv_obj_t *g_no_artwork_fallback = nullptr;
 static FallbackCoverImageLease g_no_artwork_lease = {};
+// Missing fallback file or PSRAM must not trigger TF reads every UI tick.
+static bool g_no_artwork_load_failed = false;
+static bool g_context_sync_deferred = false;
 static lv_image_dsc_t g_no_artwork_dsc = {};
 static lv_obj_t *g_placeholder_icon = nullptr;
 static lv_obj_t *g_status = nullptr;
@@ -185,11 +189,16 @@ static void artwork_ui_show_no_artwork_fallback()
     if (g_status != nullptr) lv_obj_add_flag(g_status, LV_OBJ_FLAG_HIDDEN);
 
     if (g_no_artwork_fallback == nullptr) return;
+    if (g_no_artwork_load_failed) {
+        if (g_placeholder_icon != nullptr) lv_obj_remove_flag(g_placeholder_icon, LV_OBJ_FLAG_HIDDEN);
+        return;
+    }
     if (g_no_artwork_lease.slot_index == 0xFFU) {
         if (!fallback_cover_image_acquire(
                 FallbackCoverImageKind::Artwork, &g_no_artwork_lease) ||
             g_no_artwork_lease.rgb565 == nullptr ||
             g_no_artwork_lease.width == 0U || g_no_artwork_lease.height == 0U) {
+            g_no_artwork_load_failed = true;
             artwork_ui_release_no_artwork_fallback_source();
             lv_obj_add_flag(g_no_artwork_fallback, LV_OBJ_FLAG_HIDDEN);
             if (g_placeholder_icon != nullptr) {
@@ -223,21 +232,6 @@ static void artwork_ui_show_no_artwork_fallback()
     }
 
     artwork_ui_set_no_artwork_fallback_visible(true);
-}
-
-static void artwork_ui_show_placeholder(const char *status)
-{
-    artwork_ui_set_no_artwork_fallback_visible(false);
-    if (g_image != nullptr) lv_obj_add_flag(g_image, LV_OBJ_FLAG_HIDDEN);
-    if (g_placeholder_icon != nullptr) lv_obj_remove_flag(g_placeholder_icon, LV_OBJ_FLAG_HIDDEN);
-    if (g_status != nullptr) {
-        if (status != nullptr && status[0] != '\0') {
-            lv_label_set_text(g_status, status);
-            lv_obj_remove_flag(g_status, LV_OBJ_FLAG_HIDDEN);
-        } else {
-            lv_obj_add_flag(g_status, LV_OBJ_FLAG_HIDDEN);
-        }
-    }
 }
 
 static void artwork_ui_release_compressed_source(bool hide_image = true)
@@ -614,9 +608,27 @@ static bool artwork_ui_apply_compressed_fallback(uint32_t track_index)
     return true;
 }
 
+static bool artwork_ui_audio_start_busy()
+{
+    if (bt_audio_avrc_is_sink_mode()) return false;
+    AudioStateSnapshot audio = {};
+    return audio_service_get_snapshot(&audio) &&
+        (audio.state == AudioPlaybackState::Starting ||
+         audio.state == AudioPlaybackState::Preparing ||
+         audio.state == AudioPlaybackState::Seeking);
+}
+
 static void artwork_ui_sync_context(bool force)
 {
     if (g_container == nullptr) return;
+    // Even the default JPG can need TF/decode memory on a cold cache.
+    // Defer all artwork binding until audio startup/seek pre-roll finishes.
+    if (artwork_ui_audio_start_busy()) {
+        g_context_sync_deferred = g_context_sync_deferred || force;
+        return;
+    }
+    force = force || g_context_sync_deferred;
+    g_context_sync_deferred = false;
     if (bt_audio_avrc_is_sink_mode()) {
         BtPhoneCoverSnapshot phone = {};
         BtAudioAvrcSnapshot avrc = {};
@@ -638,6 +650,7 @@ static void artwork_ui_sync_context(bool force)
             g_context_track == revision &&
             g_context_has_artwork == artwork_expected) return;
 
+        g_no_artwork_load_failed = false;
         g_context_phone = true;
         g_context_generation = kPhoneCoverGeneration;
         g_context_track = revision;
@@ -681,6 +694,7 @@ static void artwork_ui_sync_context(bool force)
     if (is_nas && !nas_library_source_ready()) {
         // NAS catalog is temporarily absent during boot/switch. Never keep a local cover visible.
         if (force || g_context_generation != 0U || g_context_track != track_index) {
+            g_no_artwork_load_failed = false;
             g_context_generation = 0U;
             g_context_track = track_index;
             g_context_has_artwork = false;
@@ -694,6 +708,7 @@ static void artwork_ui_sync_context(bool force)
     const uint32_t generation = artwork_source_active_generation();
     if (!force && generation == g_context_generation && track_index == g_context_track) return;
 
+    g_no_artwork_load_failed = false;
     g_context_generation = generation;
     g_context_track = track_index;
     g_last_loader_state_revision = UINT32_MAX;
@@ -854,7 +869,7 @@ void now_playing_artwork_set_active(bool active, bool suppress_invalidation)
 
 void now_playing_artwork_update()
 {
-    if (g_container == nullptr || !g_active) return;
+    if (g_container == nullptr || !g_active || artwork_ui_audio_start_busy()) return;
 
     artwork_ui_sync_context(false);
     if (g_context_track == UINT32_MAX) return;
@@ -927,7 +942,7 @@ void now_playing_artwork_update()
                         if (!artwork_ui_source_matches_context() &&
                             !artwork_ui_apply_compressed_fallback(g_context_track)) {
                             artwork_ui_release_all_sources();
-                            artwork_ui_show_placeholder("封面不可显示");
+                            artwork_ui_show_no_artwork_fallback();
                         }
                     }
                 }
@@ -956,7 +971,7 @@ void now_playing_artwork_update()
                     artwork_ui_show_waiting_without_placeholder();
                 }
             } else if (!artwork_ui_apply_compressed_fallback(g_context_track)) {
-                artwork_ui_show_placeholder("封面不可显示");
+                artwork_ui_show_no_artwork_fallback();
             }
             break;
 
@@ -969,14 +984,13 @@ void now_playing_artwork_update()
         case ArtworkLoadState::Failed:
             artwork_ui_release_transition_hold();
             artwork_ui_release_all_sources();
-            if (artwork_source_is_nas()) artwork_ui_show_no_artwork_fallback();
-            else artwork_ui_show_placeholder("封面加载失败");
+            artwork_ui_show_no_artwork_fallback();
             break;
 
         case ArtworkLoadState::Stopped:
             artwork_ui_release_transition_hold();
             artwork_ui_release_all_sources();
-            artwork_ui_show_placeholder("封面服务不可用");
+            artwork_ui_show_no_artwork_fallback();
             break;
 
         case ArtworkLoadState::Idle:

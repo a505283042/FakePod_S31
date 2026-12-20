@@ -345,7 +345,9 @@ static esp_err_t scan_flac_embedded(FILE *file, uint64_t file_size, MediaArtwork
             return ESP_FAIL;
         }
         const uint64_t data_offset = static_cast<uint64_t>(data_pos);
-        if (data_size == 0U || data_offset + data_size > block_end || data_offset + data_size < data_offset) {
+        // Oversized PICTURE must not even enter the image header sniff/read.
+        if (data_size == 0U || data_size > MEDIA_ARTWORK_MAX_COMPRESSED_BYTES_V2 ||
+            data_offset + data_size > block_end || data_offset + data_size < data_offset) {
             if (!seek_u64(file, block_end)) return ESP_ERR_INVALID_SIZE;
             continue;
         }

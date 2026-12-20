@@ -149,11 +149,13 @@ static uint32_t g_artwork_context_generation = 0U;
 static uint32_t g_artwork_current_track = UINT32_MAX;
 static ArtworkCurrentStage g_artwork_stage = ArtworkCurrentStage::Idle;
 static bool g_artwork_surface_terminal_failure = false;
+static bool g_artwork_terminal_default = false;
 static esp_err_t g_artwork_surface_terminal_result = ESP_OK;
 
 // 当前曲封面只在 SD 瞬态繁忙时退避；不再存在 next 的 750ms 慢重试。
 static constexpr TickType_t ARTWORK_CURRENT_RETRY_BASE = pdMS_TO_TICKS(200);
 static constexpr TickType_t ARTWORK_RETRY_MAX_DELAY = pdMS_TO_TICKS(5000);
+static constexpr uint8_t ARTWORK_CURRENT_MAX_RETRIES = 3U;
 static TickType_t g_artwork_retry_due_tick = 0;
 static uint8_t g_artwork_current_retry_count = 0U;
 
@@ -228,8 +230,23 @@ static TickType_t system_artwork_retry_delay(uint8_t retry_count)
     return delay > ARTWORK_RETRY_MAX_DELAY ? ARTWORK_RETRY_MAX_DELAY : delay;
 }
 
+static void system_artwork_finish_default(uint32_t track_index, esp_err_t reason)
+{
+    g_artwork_pending_request_id = 0U;
+    g_artwork_pending_request_tick = 0;
+    g_artwork_terminal_default = true;
+    g_artwork_stage = ArtworkCurrentStage::Complete;
+    artwork_loader_discard_unpinned();
+    ESP_LOGW(TAG, "ARTWORK_DEFAULT: track=%lu reason=%s; audio unchanged",
+        static_cast<unsigned long>(track_index), esp_err_to_name(reason));
+}
+
 static void system_artwork_schedule_retry(uint32_t track_index)
 {
+    if (g_artwork_current_retry_count >= ARTWORK_CURRENT_MAX_RETRIES) {
+        system_artwork_finish_default(track_index, ESP_ERR_TIMEOUT);
+        return;
+    }
     g_artwork_pending_request_id = 0U;
     g_artwork_pending_request_tick = 0;
     if (g_artwork_current_retry_count < UINT8_MAX) ++g_artwork_current_retry_count;
@@ -339,6 +356,7 @@ static void system_artwork_begin_context(uint32_t generation, uint32_t current_t
     g_artwork_context_generation = generation;
     g_artwork_current_track = current_track;
     g_artwork_stage = ArtworkCurrentStage::Idle;
+    g_artwork_terminal_default = false;
     g_artwork_surface_terminal_failure = false;
     g_artwork_surface_terminal_result = ESP_OK;
     g_artwork_retry_due_tick = 0;
@@ -374,8 +392,9 @@ static void system_artwork_begin_context(uint32_t generation, uint32_t current_t
         } else if (same_inflight && loader.state == ArtworkLoadState::Failed &&
                    system_artwork_load_failure_retryable(loader.result)) {
             system_artwork_schedule_retry(current_track);
-        } else if (same_inflight &&
-                   (loader.state == ArtworkLoadState::NoArtwork || loader.state == ArtworkLoadState::Failed)) {
+        } else if (same_inflight && loader.state == ArtworkLoadState::Failed) {
+            system_artwork_finish_default(current_track, loader.result);
+        } else if (same_inflight && loader.state == ArtworkLoadState::NoArtwork) {
             g_artwork_stage = ArtworkCurrentStage::Complete;
         } else if (!system_artwork_storage_window_open(current_track)) {
             g_artwork_stage = ArtworkCurrentStage::RetryCompressed;
@@ -405,6 +424,7 @@ static void system_artwork_current_update()
         g_artwork_context_generation = 0U;
         g_artwork_current_track = UINT32_MAX;
         g_artwork_stage = ArtworkCurrentStage::Idle;
+        g_artwork_terminal_default = false;
         g_artwork_surface_terminal_failure = false;
         g_artwork_surface_terminal_result = ESP_OK;
         g_artwork_retry_due_tick = 0;
@@ -416,6 +436,14 @@ static void system_artwork_current_update()
     }
 
     if (!artwork_source_is_nas() && !media_catalog_v2_ready()) return;
+
+    // I2S allocation and decoder/seek pre-roll take priority over optional
+    // new artwork work. An in-flight loader also yields each SD slice.
+    AudioStateSnapshot audio = {};
+    if (audio_service_get_snapshot(&audio) &&
+        (audio.state == AudioPlaybackState::Starting ||
+         audio.state == AudioPlaybackState::Preparing ||
+         audio.state == AudioPlaybackState::Seeking)) return;
 
     // Music 进入 Background 后 UI 已不可见，不再为后台切曲读 TF / 解码封面 / 生成 Surface。
     // 已在执行的任务不强制取消；返回前台后会按当前 track 自动补齐资源。
@@ -469,10 +497,7 @@ static void system_artwork_current_update()
             if (snapshot.state == ArtworkLoadState::Ready) {
                 // Ready 快照可能在压缩缓存被淘汰后继续保留。这里已经确认当前 cache 不可 acquire，
                 // 回到 RetryCompressed 再核验一次；若确实不存在就重新提交当前曲读取请求。
-                g_artwork_pending_request_id = 0U;
-                g_artwork_pending_request_tick = 0;
-                g_artwork_stage = ArtworkCurrentStage::RetryCompressed;
-                g_artwork_retry_due_tick = 0;
+                system_artwork_schedule_retry(current_track);
                 break;
             }
             if (snapshot.state == ArtworkLoadState::Idle) {
@@ -480,8 +505,9 @@ static void system_artwork_current_update()
             } else if (snapshot.state == ArtworkLoadState::Failed &&
                        system_artwork_load_failure_retryable(snapshot.result)) {
                 system_artwork_schedule_retry(current_track);
-            } else if (snapshot.state == ArtworkLoadState::NoArtwork ||
-                       snapshot.state == ArtworkLoadState::Failed) {
+            } else if (snapshot.state == ArtworkLoadState::Failed) {
+                system_artwork_finish_default(current_track, snapshot.result);
+            } else if (snapshot.state == ArtworkLoadState::NoArtwork) {
                 g_artwork_pending_request_id = 0U;
                 g_artwork_pending_request_tick = 0;
                 g_artwork_stage = ArtworkCurrentStage::Complete;
@@ -579,7 +605,7 @@ static void system_artwork_current_update()
 
         case ArtworkCurrentStage::Complete:
             // CoverSurface 若比 ArtworkLoader 晚启动，在压缩 fallback 已经可见的情况下补做一次 Surface。
-            if (!g_artwork_surface_terminal_failure &&
+            if (!g_artwork_terminal_default && !g_artwork_surface_terminal_failure &&
                 cover_surface_cache_is_ready() &&
                 !system_cover_surface_cached(current_track) &&
                 system_artwork_compressed_cached(current_track)) {
@@ -600,8 +626,9 @@ bool system_artwork_current_uses_default_fallback(uint32_t track_index)
     return track_index != UINT32_MAX &&
         g_artwork_current_track == track_index &&
         g_artwork_context_generation == artwork_source_active_generation() &&
-        g_artwork_surface_terminal_failure &&
-        g_artwork_surface_terminal_result == ESP_ERR_INVALID_SIZE;
+        (g_artwork_terminal_default ||
+         (g_artwork_surface_terminal_failure &&
+          g_artwork_surface_terminal_result == ESP_ERR_INVALID_SIZE));
 }
 
 

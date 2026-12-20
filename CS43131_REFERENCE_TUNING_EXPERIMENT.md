@@ -61,6 +61,16 @@ g++ -std=c++11 -Wall -Wextra -Werror -fsanitize=undefined tools/diagnostics/test
 
 ## 本地 FLAC 首块解析兼容
 
-设备日志出现 `ESP_ES_PARSER: Search overlimited 512000` / `codec_ret=-7` 时，故障发生在 I2S 启动之前。原本地起播把完整元数据交给乐鑫 Simple Decoder；现在头部跨度 >=256KiB 时直接复用 NAS/SEEK 的 42 字节 STREAMINFO 合成头，并从真实音频偏移读原始 FLAC 帧。普通小头仍保留原路径；只在首块返回 ESP_ERR_NOT_SUPPORTED 且存在附加元数据时有界重试一次。256KiB 是实验性保守门槛，不代表已证实的厂商硬限制。保留原文件、封面、索引、SEEKTABLE；不修改音频数据或 DMA/DAC/PCM 参数。
+设备日志出现 `ESP_ES_PARSER: Search overlimited 512000` / `codec_ret=-7` 时，故障发生在 I2S 启动之前。原本地起播把完整元数据交给乐鑫 Simple Decoder；最初修复对头部跨度 >=256KiB 的情况复用 NAS/SEEK 的 42 字节 STREAMINFO 合成头，并从真实音频偏移读原始 FLAC 帧；小头先尝试原路径。此门槛方案已由下方统一隔离机制取代，256KiB 并非已证实的厂商限制。保留原文件、封面、索引、SEEKTABLE；不修改音频数据或 DMA/DAC/PCM 参数。
 
 日志 `FLAC_LOCAL_OPEN` 显示规格、最大帧、头跨度、音频偏移、原始/合成头及结果。主机模拟测试已覆盖头跨度门槛、精确合成头、原始偏移与 seektable、失败重试、内存/超时错误不重试；仍需实机验证。问题歌曲本身尚未取得，不能断言元数据一定是根因。
+
+## 本地播放与可选封面/标签资源隔离
+
+- 所有可定位首帧的本地 FLAC 统一使用 42B 合成 STREAMINFO + 原文件音频帧，不再把 PICTURE、VORBIS_COMMENT、PADDING、SEEKTABLE 等送进乐鑫解析器。原文件、STREAMINFO、音频偏移、seektable 和 PCM 不变；不再因附加元数据大小重开解码器。
+- 保留原压缩封面 2MiB 上限，超限 PICTURE 在图像嗅探之前跳过；原 Surface 解码预算及 PSRAM 安全余量不变。无有效封面、永久加载失败、超预算或最多 3 次退避重试失败后展示默认封面；默认资源也无法加载时使用内置静态图标，当前上下文不持续读取默认文件。保留合法压缩图兼容路径（如部分 progressive JPEG）。
+- 音频 Starting/Preparing/Seeking 时推迟封面调度及 UI 绑定；在途本地压缩图的下一次 TF 切片让行；FLAC 既有预取水位及切片调度不变。已开始的图像处理不是强制中断，不承诺完全消除共享总线/内存争用。
+- 首次或新增/变更曲目扫描中，可选标签、歌词目录索引或封面解析内存不足时，保留基础歌曲条目，降级文件名/无歌词/无封面。核心曲库分配、旧目录索引事务保护及音频技术探测仍保留错误处理。
+- 真实音频错误（无法读取音频、无法安全定位首帧、音频格式不支持、必要音频缓冲/I2S 分配或硬件故障）不伪装成功。只隔离可选显示/元数据失败，不改变 DAC 配置或采样值。
+
+主机模拟验证：全部头大小（42B、100000B、256KiB、900000B、16MiB）走同一合成头和真实音频偏移；seektable 保留；解码不支持、必要内存不足、超时、描述符错误直接返回；封面 200/400/800ms 三次退避后进入默认终态。尚未在真实 S31 SDK 构建或实机测试。建议原问题 TF 卡曲目（含大封面）及无封面、小封面、损坏封面、连续切曲/SEEK，观察 `FLAC_LOCAL_OPEN`、`ARTWORK_DEFAULT` 与 I2S 日志。

@@ -16,6 +16,7 @@
 
 #include "app_diag_config.h"
 #include "flac_decoder.h"
+#include "audio_service.h"
 #include "artwork_source_context.h"
 #include "nas_library_source.h"
 #include "nas_catalog_service.h"
@@ -266,6 +267,14 @@ static bool artwork_lock_next_slice(
     }
     TickType_t last_wait_log = 0;
     while (artwork_request_is_latest(request)) {
+        AudioStateSnapshot audio = {};
+        if (audio_service_get_snapshot(&audio) &&
+            (audio.state == AudioPlaybackState::Starting ||
+             audio.state == AudioPlaybackState::Preparing ||
+             audio.state == AudioPlaybackState::Seeking)) {
+            vTaskDelay(ARTWORK_SD_RETRY_DELAY);
+            continue;
+        }
         size_t planned = 0U;
         FlacStorageWindowSnapshot window = {};
         if (!artwork_flac_slice_plan(&planned, &window) || planned == 0U) {

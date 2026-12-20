@@ -844,7 +844,8 @@ static esp_err_t media_library_scan_with_scratch(
             } else {
                 const esp_err_t lrc_index_ret = directory_lrc_index_build(dir, &directory_lrc_index);
                 if (lrc_index_ret == ESP_ERR_NO_MEM) {
-                    out_of_memory = true;
+                    // Optional sidecar lyric index already released/rewound on failure.
+                    ESP_LOGW(TAG, "歌词目录索引内存不足，跳过本目录外置歌词：%s", directory);
                 }
             }
         }
@@ -865,15 +866,8 @@ static esp_err_t media_library_scan_with_scratch(
             ESP_LOGW(TAG, "目录封面探测等待TF锁超时，本目录按无fallback继续：%s", directory);
             media_artwork_build_release_v2(&directory_cover);
         } else if (directory_cover_ret == ESP_ERR_NO_MEM) {
-            out_of_memory = true;
-            {
-                StorageSdLockGuard sd_lock(LIBRARY_SD_LOCK_TIMEOUT);
-                if (sd_lock.locked()) {
-                    closedir(dir);
-                }
-            }
-            heap_caps_free(directory);
-            break;
+            ESP_LOGW(TAG, "目录封面内存不足，按无fallback继续：%s", directory);
+            media_artwork_build_release_v2(&directory_cover);
         }
         struct dirent *entry = nullptr;
         while (true) {
@@ -1257,7 +1251,8 @@ static esp_err_t media_library_scan_with_scratch(
                                     metadata_build = static_cast<MediaMetadataBuildV2 *>(
                                         heap_caps_calloc(1, sizeof(MediaMetadataBuildV2), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
                                     if (metadata_build == nullptr) {
-                                        out_of_memory = true;
+                                        metadata_failed_count++;
+                                        record_scan_issue(full_path, "Metadata 内存不足，保留文件名基础条目");
                                     } else {
                                         esp_err_t metadata_ret = ESP_OK;
                                         const int64_t metadata_started_us = esp_timer_get_time();
@@ -1293,7 +1288,7 @@ static esp_err_t media_library_scan_with_scratch(
                                             metadata_build = nullptr;
                                             metadata_failed_count++;
                                             if (metadata_ret == ESP_ERR_NO_MEM) {
-                                                out_of_memory = true;
+                                                record_scan_issue(full_path, "Metadata 内存不足，保留文件名基础条目");
                                             } else if (format == MediaFormat::OPUS && metadata_ret == ESP_ERR_INVALID_SIZE) {
                                                 record_scan_issue(full_path, "OpusTags 字段范围异常，已回退文件名");
                                             } else if (format == MediaFormat::OPUS && metadata_ret == ESP_ERR_INVALID_RESPONSE) {
@@ -1334,7 +1329,8 @@ static esp_err_t media_library_scan_with_scratch(
                                     artwork_build = static_cast<MediaArtworkBuildV2 *>(
                                         heap_caps_calloc(1, sizeof(MediaArtworkBuildV2), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
                                     if (artwork_build == nullptr) {
-                                        out_of_memory = true;
+                                        artwork_failed_count++;
+                                        record_scan_issue(full_path, "封面索引内存不足，按无封面继续");
                                     } else {
                                         const int64_t artwork_started_us = esp_timer_get_time();
                                         const esp_err_t artwork_ret = media_artwork_scan_open_file_v2(
@@ -1351,7 +1347,7 @@ static esp_err_t media_library_scan_with_scratch(
                                             artwork_build = nullptr;
                                             artwork_failed_count++;
                                             if (artwork_ret == ESP_ERR_NO_MEM) {
-                                                out_of_memory = true;
+                                                record_scan_issue(full_path, "封面索引内存不足，按无封面继续");
                                             } else {
                                                 record_scan_issue(full_path, format == MediaFormat::OPUS
                                                     ? "Opus内嵌/目录封面解析失败，已按无封面处理"
@@ -1399,37 +1395,27 @@ static esp_err_t media_library_scan_with_scratch(
                             heap_caps_calloc(1, sizeof(MediaArtworkBuildV2), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)
                         );
                         if (artwork_build == nullptr) {
-                            out_of_memory = true;
-                            if (metadata_build != nullptr) {
-                                media_metadata_build_release(metadata_build);
-                                heap_caps_free(metadata_build);
-                                metadata_build = nullptr;
-                            }
-                            break;
-                        }
-                        const int64_t artwork_started_us = esp_timer_get_time();
-                        const esp_err_t artwork_ret = media_artwork_scan_file_v2(
-                            full_path, format, static_cast<uint64_t>(info.st_size), &directory_cover, artwork_build
-                        );
-                        log_slow_scan_stage("封面索引", full_path, artwork_started_us);
-                        if (artwork_ret == ESP_OK) {
-                            artwork_scanned_count++;
-                        } else {
-                            ESP_LOGW(TAG, "封面 locator 解析失败，按无封面继续：%s [%s] ret=%s",
-                                full_path, media_format_name(format), esp_err_to_name(artwork_ret));
-                            media_artwork_build_release_v2(artwork_build);
-                            heap_caps_free(artwork_build);
-                            artwork_build = nullptr;
                             artwork_failed_count++;
-                            if (artwork_ret == ESP_ERR_NO_MEM) {
-                                out_of_memory = true;
-                                if (metadata_build != nullptr) {
-                                    media_metadata_build_release(metadata_build);
-                                    heap_caps_free(metadata_build);
-                                }
-                                break;
+                            record_scan_issue(full_path, "封面索引内存不足，按无封面继续");
+                        } else {
+                            const int64_t artwork_started_us = esp_timer_get_time();
+                            const esp_err_t artwork_ret = media_artwork_scan_file_v2(
+                                full_path, format, static_cast<uint64_t>(info.st_size), &directory_cover, artwork_build
+                            );
+                            log_slow_scan_stage("封面索引", full_path, artwork_started_us);
+                            if (artwork_ret == ESP_OK) {
+                                artwork_scanned_count++;
+                            } else {
+                                ESP_LOGW(TAG, "封面 locator 解析失败，按无封面继续：%s [%s] ret=%s",
+                                    full_path, media_format_name(format), esp_err_to_name(artwork_ret));
+                                media_artwork_build_release_v2(artwork_build);
+                                heap_caps_free(artwork_build);
+                                artwork_build = nullptr;
+                                artwork_failed_count++;
+                                record_scan_issue(full_path, artwork_ret == ESP_ERR_NO_MEM
+                                    ? "封面索引内存不足，按无封面继续"
+                                    : "APIC/PICTURE 封面解析失败，已按无封面处理");
                             }
-                            record_scan_issue(full_path, "APIC/PICTURE 封面解析失败，已按无封面处理");
                         }
                     }
 
