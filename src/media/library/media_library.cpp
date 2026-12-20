@@ -996,6 +996,7 @@ static esp_err_t media_library_scan_with_scratch(
 
                     const bool deep_probe_format =
                         format == MediaFormat::FLAC || format == MediaFormat::MP3 || format == MediaFormat::OPUS;
+                    const bool deep_metadata_format = deep_probe_format || format == MediaFormat::WAV;
 
                     if (have_previous_v2) {
                         const MediaManifestRecordV2 *old_manifest = nullptr;
@@ -1021,7 +1022,7 @@ static esp_err_t media_library_scan_with_scratch(
                             // 不要为每首未变化歌曲立刻 clone title/artist/album/lyrics。
                             // 无变化曲库最后会直接 move 旧 Catalog，这些临时对象创建后马上又会被释放。
                             // 真正发现新增/更新时，再在 Catalog 重建前统一补齐。
-                            if (deep_probe_format &&
+                            if (deep_metadata_format &&
                                 (old_v2_track->metadata_flags & MEDIA_TRACK_META_SCANNED_V2) != 0U) {
                                 if (fast_boot_incremental) {
                                     metadata_reused = true;
@@ -1133,6 +1134,17 @@ static esp_err_t media_library_scan_with_scratch(
                         }
                     }
 
+                    if (!basic_only && format == MediaFormat::WAV && v2_signature_match &&
+                        old_v2_track && !(old_v2_track->metadata_flags & MEDIA_TRACK_META_SCANNED_V2)) {
+                        if (artwork_build) {
+                            media_artwork_build_release_v2(artwork_build);
+                            heap_caps_free(artwork_build);
+                            artwork_build = nullptr;
+                        }
+                        artwork_reused = false;
+                        artwork_unchanged = false;
+                    }
+
                     // 新增/文件签名变化在深度 probe 前就能确定，先通知启动页，避免用户只在扫描快结束时才看到提示。
                     if (have_previous_v2) {
                         if (old_v2_track == nullptr) {
@@ -1167,10 +1179,10 @@ static esp_err_t media_library_scan_with_scratch(
                     // 对大目录而言 fopen(path) 的 FAT 长文件名查找往往比解析本身更贵，因此这里
                     // 优先保证“一首需要深度解析的音频 = 一次打开”，各解析器内部只做 fseek 复位。
                     const bool need_probe_scan = !basic_only && deep_probe_format && !reused;
-                    const bool need_metadata_scan = !basic_only && deep_probe_format && !metadata_reused;
-                    const bool need_artwork_scan = !basic_only && deep_probe_format && !artwork_reused;
+                    const bool need_metadata_scan = !basic_only && deep_metadata_format && !metadata_reused;
+                    const bool need_artwork_scan = !basic_only && deep_metadata_format && !artwork_reused;
                     bool shared_deep_scan_handled = false;
-                    if (deep_probe_format &&
+                    if (deep_metadata_format &&
                         (need_probe_scan || need_metadata_scan || need_artwork_scan)) {
                         shared_deep_scan_handled = true;
                         const int64_t open_started_us = esp_timer_get_time();
@@ -1434,7 +1446,7 @@ static esp_err_t media_library_scan_with_scratch(
 
                     const bool full_track_reused =
                         v2_signature_match &&
-                        (!deep_probe_format || (reused && metadata_reused)) &&
+                        (!deep_probe_format || reused) && (!deep_metadata_format || metadata_reused) &&
                         artwork_unchanged;
                     if (full_track_reused) {
                         full_track_reused_count++;
@@ -1790,7 +1802,7 @@ static esp_err_t media_library_scan_with_scratch(
             const uint32_t old_track_index =
                 static_cast<uint32_t>(old_track - previous_v2.catalog.tracks);
             const bool deep_probe_format =
-                entry.format == MediaFormat::FLAC || entry.format == MediaFormat::MP3 || entry.format == MediaFormat::OPUS;
+                entry.format == MediaFormat::FLAC || entry.format == MediaFormat::MP3 || entry.format == MediaFormat::OPUS || entry.format == MediaFormat::WAV;
 
             if (deep_probe_format && entry.metadata_build == nullptr &&
                 (old_track->metadata_flags & MEDIA_TRACK_META_SCANNED_V2) != 0U) {

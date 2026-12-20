@@ -87,6 +87,11 @@ static lv_obj_t *g_time = nullptr;
 static lv_obj_t *g_language_button = nullptr;
 static lv_obj_t *g_language_label = nullptr;
 static lv_obj_t *g_language_menu = nullptr;
+static lv_obj_t *g_manual_prev = nullptr;
+static lv_obj_t *g_manual_next = nullptr;
+static uint32_t g_manual_page = 0;
+static uint32_t g_manual_pages = 0;
+static bool g_manual_controls_attempted = false;
 static lv_obj_t *g_aux_lines[2] = {};
 static LyricsMarquee g_primary_marquee;
 static LyricsMarquee g_aux_marquees[2];
@@ -552,9 +557,62 @@ static void lyrics_view_language_button_cb(lv_event_t *event)
     screen_lock_simple_raise();
 }
 
+static void lyrics_view_manual_page_cb(lv_event_t *event)
+{
+    if (!g_manual_pages || lyrics_view_click_suppressed()) return;
+    if (lv_event_get_current_target_obj(event)==g_manual_prev) {
+        if (g_manual_page) --g_manual_page;
+    } else if (g_manual_page+1U<g_manual_pages) ++g_manual_page;
+    lyrics_view_timer_cb(nullptr);
+}
+
+static lv_obj_t *lyrics_view_create_manual_button(const char *symbol,int32_t x)
+{
+    if (!g_root) return nullptr;
+    auto *button=lv_button_create(g_root);
+    if (!button) return nullptr;
+    ui_common_lock_object(button);
+    lv_obj_set_size(button,36,36);
+    lv_obj_align(button,LV_ALIGN_TOP_MID,x,81);
+    lv_obj_set_style_radius(button,LV_RADIUS_CIRCLE,0);
+    lv_obj_set_style_bg_color(button,lv_color_hex(0x202C38),0);
+    lv_obj_set_style_shadow_width(button,0,0);
+    lv_obj_set_style_pad_all(button,0,0);
+    auto *label=lv_label_create(button);
+    if (!label) { lv_obj_delete(button); return nullptr; }
+    ui_common_lock_object(label);
+    lv_label_set_text(label,symbol);
+    lv_obj_set_style_text_font(label,lv_font_default(),0);
+    lv_obj_center(label);
+    lv_obj_add_event_cb(button,lyrics_view_control_capture_cb,LV_EVENT_ALL,nullptr);
+    lv_obj_add_event_cb(button,lyrics_view_manual_page_cb,LV_EVENT_CLICKED,nullptr);
+    return button;
+}
+
 static void lyrics_view_language_sync(const LyricsWindowSnapshot *window)
 {
-    const uint16_t available = window && window->state == LyricsLoadState::Ready
+    const bool manual=window && window->state==LyricsLoadState::Ready && window->unsynced;
+    g_manual_pages=manual ? static_cast<uint32_t>((window->line_count+LYRICS_VIEW_WINDOW_LINES-1U)/
+        LYRICS_VIEW_WINDOW_LINES) : 0U;
+    if (manual) {
+        g_manual_page=window->current_line_index;
+        if (!g_manual_controls_attempted) {
+            g_manual_controls_attempted=true;
+            if (!g_manual_prev) g_manual_prev=lyrics_view_create_manual_button(LV_SYMBOL_LEFT,-145);
+            if (!g_manual_next) g_manual_next=lyrics_view_create_manual_button(LV_SYMBOL_RIGHT,145);
+        }
+    } else g_manual_controls_attempted=false;
+    lv_obj_t *manual_buttons[]={g_manual_prev,g_manual_next};
+    for (auto *button : manual_buttons) {
+        if (!button) continue;
+        if (manual) {
+            if (lv_obj_has_flag(button,LV_OBJ_FLAG_HIDDEN)) lv_obj_remove_flag(button,LV_OBJ_FLAG_HIDDEN);
+            const bool disabled=button==g_manual_prev ? g_manual_page==0U : g_manual_page+1U>=g_manual_pages;
+            if (disabled && !lv_obj_has_state(button,LV_STATE_DISABLED)) lv_obj_add_state(button,LV_STATE_DISABLED);
+            else if (!disabled && lv_obj_has_state(button,LV_STATE_DISABLED)) lv_obj_remove_state(button,LV_STATE_DISABLED);
+        } else if (!lv_obj_has_flag(button,LV_OBJ_FLAG_HIDDEN)) lv_obj_add_flag(button,LV_OBJ_FLAG_HIDDEN);
+    }
+    const uint16_t available = window && window->state == LyricsLoadState::Ready && !manual
         ? window->available_modes : 0U;
     const auto mode = available ? window->effective_mode : LyricsDisplayMode::Original;
     if (available != g_language_modes || mode != g_language_effective) {
@@ -563,7 +621,10 @@ static void lyrics_view_language_sync(const LyricsWindowSnapshot *window)
         g_language_effective = mode;
     }
     if (!g_language_button || !g_language_label) return;
-    const char *text = lyrics_view_language_name(mode);
+    char page_text[48]={};
+    if (manual) snprintf(page_text,sizeof(page_text),"未同步 %lu/%lu",
+        static_cast<unsigned long>(g_manual_page+1U),static_cast<unsigned long>(g_manual_pages));
+    const char *text = manual ? page_text : lyrics_view_language_name(mode);
     lyrics_view_label_set_text_if_changed(g_language_label,text);
     const bool disabled = lv_obj_has_state(g_language_button,LV_STATE_DISABLED);
     if (available && disabled) lv_obj_remove_state(g_language_button,LV_STATE_DISABLED);
@@ -1093,6 +1154,7 @@ static void lyrics_view_apply_ready_window(const LyricsWindowSnapshot &window, b
         const LyricsWindowLine &line = window.lines[i];
         if (i != 2U) lyrics_view_label_set_text_if_changed(g_lines[i], line.valid ? line.text : "");
         lyrics_view_apply_line_role(i, new_layout, line.current);
+        if (window.unsynced) lv_obj_set_style_text_color(g_lines[i],lv_color_hex(0xD5DFE8),0);
     }
 
     for (size_t i = 0U; i < 2U; ++i) {
@@ -1249,6 +1311,7 @@ static void lyrics_view_request_if_needed(uint32_t track_index)
         (track_index == g_requested_track && is_nas == g_requested_is_nas &&
          generation == g_requested_generation)) return;
     lyrics_view_language_sync(nullptr);
+    g_manual_page=0U;
     g_last_document_revision = 0U;
     g_last_current_line = UINT32_MAX;
     g_last_time_second = UINT32_MAX;
@@ -1432,7 +1495,7 @@ static void lyrics_view_timer_cb(lv_timer_t *timer)
 
     LyricsWindowSnapshot window = {};
     LyricsWindowExtras extras = {};
-    if (!lyrics_service_get_window(track_index, position_ms, &window, LYRICS_USE_DISPLAY_MODE, &extras)) {
+    if (!lyrics_service_get_window(track_index, position_ms, &window, LYRICS_USE_DISPLAY_MODE, &extras,g_manual_page)) {
         lyrics_view_language_sync(nullptr);
         return;
     }
@@ -1447,7 +1510,7 @@ static void lyrics_view_timer_cb(lv_timer_t *timer)
         audio.track_index == track_index && audio.seek_revision != g_last_seek_revision;
     if (document_changed || line_changed || gap_seek) {
         bool animate_forward = false;
-        if (!document_changed &&
+        if (!document_changed && !window.unsynced &&
             g_last_current_line != UINT32_MAX &&
             window.current_line_index == g_last_current_line + 1U &&
             audio_ok && audio.track_index == track_index &&

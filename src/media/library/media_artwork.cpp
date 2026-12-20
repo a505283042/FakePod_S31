@@ -13,6 +13,7 @@
 #include "esp_log.h"
 #include "media_catalog_v2.h"
 #include "media_ogg_opus.h"
+#include "media_riff_id3.h"
 #include "app_diag_config.h"
 
 #if APP_DIAG_LIBRARY_ARTWORK
@@ -402,7 +403,9 @@ static bool parse_apic_payload_locator(
     uint16_t *out_height
 )
 {
-    if (file == nullptr || payload_size < (v22_pic ? 6U : 5U) || !seek_u64(file, payload_offset)) {
+    if (file == nullptr || payload_size < (v22_pic ? 6U : 5U) ||
+        payload_size > MEDIA_ARTWORK_MAX_COMPRESSED_BYTES_V2 + ID3_APIC_PREFIX_SCAN_BYTES ||
+        !seek_u64(file, payload_offset)) {
         return false;
     }
     const size_t prefix_size = payload_size < ID3_APIC_PREFIX_SCAN_BYTES
@@ -465,9 +468,9 @@ static bool parse_apic_payload_locator(
     return true;
 }
 
-static esp_err_t scan_mp3_embedded(FILE *file, uint64_t file_size, MediaArtworkBuildV2 *selected)
+static esp_err_t scan_mp3_embedded(FILE *file, uint64_t file_size, MediaArtworkBuildV2 *selected, uint64_t base = 0U)
 {
-    if (file == nullptr || selected == nullptr || !seek_u64(file, 0U)) {
+    if (file == nullptr || selected == nullptr || base > file_size || file_size-base < 10U || !seek_u64(file, base)) {
         return ESP_ERR_INVALID_ARG;
     }
     uint8_t header[10] = {};
@@ -488,11 +491,11 @@ static esp_err_t scan_mp3_embedded(FILE *file, uint64_t file_size, MediaArtworkB
         return ESP_OK;
     }
     const uint32_t tag_size = read_synchsafe_u28(header + 6U);
-    const uint64_t tag_end = 10ULL + tag_size;
+    const uint64_t tag_end = base + 10ULL + tag_size;
     if (tag_end > file_size) {
         return ESP_ERR_INVALID_SIZE;
     }
-    uint64_t cursor = 10U;
+    uint64_t cursor = base + 10U;
     if (version >= 3U && (flags & 0x40U) != 0U) {
         uint8_t size_bytes[4] = {};
         if (!seek_u64(file, cursor) || fread(size_bytes, 1, 4U, file) != 4U) {
@@ -696,7 +699,7 @@ esp_err_t media_artwork_scan_open_file_v2(
     }
     media_artwork_build_release_v2(out_artwork);
 
-    if (format == MediaFormat::MP3 || format == MediaFormat::FLAC || format == MediaFormat::OPUS) {
+    if (format == MediaFormat::MP3 || format == MediaFormat::FLAC || format == MediaFormat::OPUS || format == MediaFormat::WAV) {
         if (file == nullptr) {
             return ESP_ERR_INVALID_ARG;
         }
@@ -705,6 +708,14 @@ esp_err_t media_artwork_scan_open_file_v2(
             embedded_ret = scan_mp3_embedded(file, file_size, out_artwork);
         } else if (format == MediaFormat::FLAC) {
             embedded_ret = scan_flac_embedded(file, file_size, out_artwork);
+        } else if (format == MediaFormat::WAV) {
+            MediaRiffId3Range id3{};
+            if (media_riff_find_id3(file_size,[&](uint64_t off,uint8_t *buf,size_t n) {
+                    return seek_u64(file,off) && fread(buf,1,n,file)==n;
+                },&id3)) {
+                // Reuse the ID3 APIC locator and existing JPEG/PNG pipeline.
+                embedded_ret=scan_mp3_embedded(file,id3.offset+id3.size,out_artwork,id3.offset);
+            }
         } else {
             embedded_ret = scan_opus_embedded(file, file_size, out_artwork);
         }
@@ -766,7 +777,7 @@ esp_err_t media_artwork_scan_file_v2(
         return ESP_ERR_TIMEOUT;
     }
 
-    if (format != MediaFormat::MP3 && format != MediaFormat::FLAC && format != MediaFormat::OPUS) {
+    if (format != MediaFormat::MP3 && format != MediaFormat::FLAC && format != MediaFormat::OPUS && format != MediaFormat::WAV) {
         return media_artwork_scan_open_file_v2(
             nullptr, path, format, file_size, directory_fallback, out_artwork);
     }

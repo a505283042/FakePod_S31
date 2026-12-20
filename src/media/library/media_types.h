@@ -36,7 +36,7 @@ inline const char *media_format_name(MediaFormat format)
 enum class MediaArtworkSourceV2 : uint8_t
 {
     None = 0,
-    Mp3Apic = 1,
+    Mp3Apic = 1, // legacy name: ID3 APIC/PIC in MP3 or RIFF/WAVE
     FlacPicture = 2,
     ExternalFile = 3,
     // Ogg Opus 的 METADATA_BLOCK_PICTURE；data_offset 保存 OpusTags comment 序号。

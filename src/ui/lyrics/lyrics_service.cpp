@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <new>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -94,6 +95,7 @@ struct LyricsDocument
     bool typed_groups = false;
     bool untyped_groups = false;
     bool explicit_gaps = false; // SRT/ASS have independent start and end times.
+    bool unsynced = false; // real text, never fabricate playback timestamps
 };
 
 static QueueHandle_t g_queue = nullptr;
@@ -297,7 +299,9 @@ static esp_err_t lyrics_read_file(
     const LyricsLoadRequest &request,
     const char *path,
     char **out_data,
-    size_t *out_size)
+    size_t *out_size,
+    uint64_t offset = 0U,
+    uint32_t range_size = 0U)
 {
     if (path == nullptr || out_data == nullptr || out_size == nullptr) {
         return ESP_ERR_INVALID_ARG;
@@ -325,11 +329,14 @@ static esp_err_t lyrics_read_file(
         break;
     }
 
-    if (info.st_size <= 0 || static_cast<uint64_t>(info.st_size) > LYRICS_FILE_MAX_BYTES) {
+    const uint64_t actual = info.st_size > 0 ? static_cast<uint64_t>(info.st_size) : 0U;
+    const uint64_t wanted_size = range_size ? range_size : actual;
+    if (!wanted_size || wanted_size > LYRICS_FILE_MAX_BYTES || offset > actual ||
+        wanted_size > actual-offset || offset > static_cast<uint64_t>(LONG_MAX)) {
         return ESP_ERR_INVALID_SIZE;
     }
 
-    const size_t size = static_cast<size_t>(info.st_size);
+    const size_t size = static_cast<size_t>(wanted_size);
     char *data = static_cast<char *>(lyrics_psram_alloc(size + 1U));
     if (data == nullptr) {
         return ESP_ERR_NO_MEM;
@@ -354,6 +361,10 @@ static esp_err_t lyrics_read_file(
             break;
         }
         file = fopen(path, "rb");
+        if (file != nullptr && offset && fseek(file,static_cast<long>(offset),SEEK_SET)!=0) {
+            fclose(file);
+            file=nullptr;
+        }
         if (file != nullptr) g_sd_file_open = true;
         break;
     }
@@ -1145,6 +1156,7 @@ static esp_err_t lyrics_parse_utf8_lrc(const char *data, size_t size, LyricsDocu
 }
 
 #include "lyrics_subtitle_parser.inc"
+#include "lyrics_embedded_parser.inc"
 
 static uint32_t lyrics_group_first(const LyricsDocument &doc, uint32_t index)
 {
@@ -1422,8 +1434,19 @@ static void lyrics_fill_window_line(const LyricsDocument &doc, const LyricsLineR
 
 static void lyrics_build_window(const LyricsDocument &primary, uint64_t position_ms,
         LyricsDisplayMode wanted, uint8_t variant, LyricsWindowSnapshot *out,
-        LyricsWindowExtras *extras)
+        LyricsWindowExtras *extras,uint32_t manual_page = 0U)
 {
+    if (primary.unsynced) {
+        out->unsynced=true;
+        out->line_count=primary.line_count;
+        const uint32_t last_page=(primary.line_count-1U)/LYRICS_VIEW_WINDOW_LINES;
+        const uint32_t page=std::min(manual_page,last_page);
+        out->current_line_index=page;
+        const uint32_t first=page*LYRICS_VIEW_WINDOW_LINES;
+        for (size_t slot=0;slot<LYRICS_VIEW_WINDOW_LINES && first+slot<primary.line_count;++slot)
+            lyrics_fill_window_line(primary,primary.lines[first+slot],first+slot,false,0,out->lines[slot]);
+        return;
+    }
     out->available_modes = lyrics_available_modes(primary);
     const auto mode = variant == LYRICS_USE_DISPLAY_MODE ? lyrics_effective_mode(primary,wanted) :
         variant == 1U ? LyricsDisplayMode::Alternate1 :
@@ -1548,6 +1571,64 @@ static void lyrics_load_local_language(const LyricsLoadRequest &request, LyricsR
     }
 }
 
+static esp_err_t lyrics_load_embedded(const LyricsLoadRequest &request,char *path,size_t capacity,
+                                      LyricsDocument *parsed)
+{
+    if (request.is_nas) return ESP_ERR_NOT_FOUND;
+    LyricsDocument fallback{};
+    auto cancelled=[&]() {
+        lyrics_document_release(&fallback);
+        return ESP_ERR_INVALID_STATE;
+    };
+    // Synced locators first, then USLT/Vorbis lyrics. Do not read large tags or
+    // hold Catalog pointers across TF QoS waits. Bound malformed ref counts.
+    for (unsigned pass=0;pass<2;++pass) {
+        for (uint16_t ordinal=0;ordinal<32U;++ordinal) {
+            if (!lyrics_request_is_latest(request.request_id)) return cancelled();
+            LyricsRefV2 ref{};
+            {
+                MediaTrackViewV2 track{};
+                if (!media_catalog_v2_get_track_view(request.track_index,&track) || !track.row ||
+                    !track.path || track.generation!=request.catalog_generation) return cancelled();
+                const auto *catalog=media_catalog_v2_current();
+                if (!catalog || ordinal>=track.row->lyrics_ref_count) break;
+                const uint64_t index=uint64_t(track.row->lyrics_ref_start)+ordinal;
+                if (index>=catalog->lyrics_ref_count) break;
+                ref=catalog->lyrics_refs[index];
+                if (ref.source!=MediaLyricsSourceV2::EmbeddedTag || !ref.data_size ||
+                    ref.data_size>LYRICS_FILE_MAX_BYTES ||
+                    (pass==0)!=(ref.kind==MediaLyricsKindV2::Synced)) continue;
+                if (strlen(track.path)>=capacity) continue;
+                memcpy(path,track.path,strlen(track.path)+1U);
+                if (media_catalog_v2_generation()!=request.catalog_generation) return cancelled();
+            }
+            char *raw=nullptr; size_t size=0;
+            esp_err_t ret=lyrics_read_file(request,path,&raw,&size,ref.data_offset,ref.data_size);
+            if (ret==ESP_OK) ret=lyrics_parse_embedded(raw,size,
+                (ref.flags&MEDIA_LYRICS_REF_ID3_FRAME_PAYLOAD_V2)!=0,
+                (ref.flags&MEDIA_LYRICS_REF_NEEDS_ID3_UNSYNC_V2)!=0,
+                ref.kind==MediaLyricsKindV2::Synced,parsed);
+            heap_caps_free(raw);
+            if (ret==ESP_ERR_INVALID_STATE) return cancelled();
+            if (ret==ESP_OK && !parsed->unsynced) {
+                lyrics_document_release(&fallback);
+                return ESP_OK;
+            }
+            if (ret==ESP_OK && !fallback.lines) {
+                fallback=*parsed;
+                *parsed={};
+            } else lyrics_document_release(parsed);
+            // Under memory pressure preserve the already usable text.
+            if (ret==ESP_ERR_NO_MEM && fallback.lines) {
+                *parsed=fallback;
+                return ESP_OK;
+            }
+        }
+    }
+    if (fallback.lines) { *parsed=fallback; return ESP_OK; }
+    return ESP_ERR_NOT_FOUND;
+}
+
 static void lyrics_task(void *arg)
 {
     (void)arg;
@@ -1595,6 +1676,9 @@ static void lyrics_task(void *arg)
                 ESP_LOGW(TAG, "歌词候选读取/解析失败，尝试后备：%s err=%s", path, esp_err_to_name(ret));
             }
         }
+        if (ret!=ESP_OK && ret!=ESP_ERR_INVALID_STATE && !request.is_nas) {
+            ret=lyrics_load_embedded(request,path,sizeof(path),&parsed);
+        }
         if (!lyrics_request_is_latest(request.request_id)) {
             lyrics_document_release(&parsed);
             continue;
@@ -1615,6 +1699,7 @@ static void lyrics_task(void *arg)
         const uint32_t pool_size = parsed.text_pool_size;
         const uint32_t word_count = parsed.word_count;
         const uint32_t row_count = parsed.row_count;
+        const bool parsed_unsynced=parsed.unsynced;
         lyrics_publish_state(request, LyricsLoadState::Ready, ESP_OK, &parsed);
         ESP_LOGI(TAG, "歌词已就绪：track=%lu lines=%lu rows=%lu words=%lu text_pool=%luB path=%s",
             static_cast<unsigned long>(request.track_index),
@@ -1622,7 +1707,7 @@ static void lyrics_task(void *arg)
             static_cast<unsigned long>(word_count), static_cast<unsigned long>(pool_size), path);
         // Original is already Ready even if optional reads are slow, malformed,
         // or fail allocation. Each track is independently cancellable.
-        if (!request.is_nas) {
+        if (!request.is_nas && !parsed_unsynced) {
             lyrics_load_local_language(request,LyricsRole::Translation,path,sizeof(path));
             lyrics_load_local_language(request,LyricsRole::Romanization,path,sizeof(path));
         }
@@ -1796,7 +1881,7 @@ bool lyrics_service_set_display_mode(LyricsDisplayMode mode)
 
 bool lyrics_service_get_window(uint32_t track_index, uint64_t position_ms,
                                LyricsWindowSnapshot *out_snapshot, uint8_t variant,
-                               LyricsWindowExtras *extras)
+                               LyricsWindowExtras *extras,uint32_t manual_page)
 {
     if (!g_ready || !g_mutex || !out_snapshot) return false;
     *out_snapshot = {};
@@ -1814,7 +1899,7 @@ bool lyrics_service_get_window(uint32_t track_index, uint64_t position_ms,
         g_document.is_nas == (player_state_get_source() == PlayerMediaSource::Nas) &&
         g_document.catalog_generation == g_loading_generation &&
         g_document.lines && g_document.line_count) {
-        lyrics_build_window(g_document, position_ms, g_display_mode, variant, out_snapshot, extras);
+        lyrics_build_window(g_document, position_ms, g_display_mode, variant, out_snapshot, extras, manual_page);
     }
     xSemaphoreGive(g_mutex);
     return true;

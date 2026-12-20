@@ -800,7 +800,7 @@ static void cassette_view_update_mini_lyrics()
         return;
     }
 
-    if (window.track_index != track || window.state != LyricsLoadState::Ready) {
+    if (window.track_index != track || window.state != LyricsLoadState::Ready || window.unsynced) {
         if (g_last_lyrics_revision != window.revision || g_last_lyrics_line != UINT32_MAX) {
             cassette_view_clear_lyrics();
             g_last_lyrics_revision = window.revision;

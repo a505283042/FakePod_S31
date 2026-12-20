@@ -278,7 +278,7 @@ esp_err_t media_catalog_v2_validate(const MusicCatalogV2 *catalog)
                 if (artwork.path_off != 0U || artwork.source_modified_time != 0 ||
                     artwork.data_offset > track.file_size_bytes ||
                     static_cast<uint64_t>(artwork.data_size) > track.file_size_bytes - artwork.data_offset ||
-                    (artwork.source == MediaArtworkSourceV2::Mp3Apic && track.format != MediaFormat::MP3) ||
+                    (artwork.source == MediaArtworkSourceV2::Mp3Apic && track.format != MediaFormat::MP3 && track.format != MediaFormat::WAV) ||
                     (artwork.source == MediaArtworkSourceV2::FlacPicture && track.format != MediaFormat::FLAC) ||
                     ((artwork.flags & MEDIA_ARTWORK_REF_NEEDS_ID3_UNSYNC_V2) != 0U &&
                      artwork.source != MediaArtworkSourceV2::Mp3Apic)) {

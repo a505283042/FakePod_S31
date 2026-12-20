@@ -71,6 +71,21 @@ static LyricsWindowLine current_sub(const LyricsDocument &d,uint64_t pos) {
 static const char *ass_header="[Script Info]\nTitle: test\n[Events]\n"
     "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n";
 
+static LyricsDocument parse_emb(std::string raw,bool id3=false,bool unsync=false,bool synced=false) {
+    LyricsDocument d={};
+    assert(lyrics_parse_embedded(raw.data(),raw.size(),id3,unsync,synced,&d)==ESP_OK);
+    return d;
+}
+static std::string uslt(uint8_t enc,std::string text) {
+    std::string s(1,char(enc)); s+="eng"; s+='\0';
+    if (enc==1||enc==2) s+='\0';
+    return s+text;
+}
+static void sylt_entry(std::string &raw,const std::string &t,uint32_t ms) {
+    raw+=t; raw+='\0';
+    for(int shift=24;shift>=0;shift-=8) raw+=char(ms>>shift);
+}
+
 int main() {
     {
         auto d = parse("[offset:100]\n[00:12.00][00:20.000]hello &amp; world\n[00:10.00]先\n");
@@ -364,6 +379,72 @@ int main() {
         fail_at=alloc_calls+3; assert(lyrics_parse_lrc(s.data(),s.size(),&d,LyricsFormat::Ass)==ESP_OK);
         fail_at=0; assert(d.word_count==0 && !strcmp(text(d,0),"AB"));
         release(d); puts("PASS subtitle PSRAM allocation failures, optional karaoke fallback and release");
+    }
+
+    {
+        auto d=parse_emb("[00:01.00]one\n[00:03.00]two\n");
+        assert(!d.unsynced && d.line_count==2 && !strcmp(text(d,1),"two"));
+        release(d);
+        d=parse_emb("line one\nline two\nline three\nline four\nline five\nline six\n");
+        assert(d.unsynced && d.line_count==6);
+        LyricsWindowSnapshot snap={}; LyricsWindowExtras extras={};
+        lyrics_build_window(d,999999,LyricsDisplayMode::All,LYRICS_USE_DISPLAY_MODE,&snap,&extras,1);
+        assert(snap.unsynced && snap.current_line_index==1 && !snap.lines[0].current &&
+            !strcmp(snap.lines[0].text,"line six") && !snap.lines[1].valid && !extras.count);
+        snap={};
+        lyrics_build_window(d,0,LyricsDisplayMode::All,LYRICS_USE_DISPLAY_MODE,&snap,nullptr,99);
+        assert(snap.current_line_index==1);
+        release(d); puts("PASS embedded Vorbis synced LRC and untimed manual paging independent of playback");
+    }
+    {
+        auto d=parse_emb(uslt(3,"[00:02.00]中文\n"),true);
+        assert(!d.unsynced && !strcmp(text(d,0),"中文")); release(d);
+        d=parse_emb(uslt(0,std::string("caf")+char(0xe9)),true);
+        assert(d.unsynced && !strcmp(text(d,0),"café")); release(d);
+        std::string raw; raw+=char(1); raw+="eng"; raw+=char(0xff);raw+=char(0xfe);
+        raw+='d';raw+='\0';raw+='\0';raw+='\0'; // descriptor with LE BOM; body inherits
+        raw+='A';raw+='\0';raw+='B';raw+='\0';
+        d=parse_emb(raw,true);
+        assert(d.unsynced && !strcmp(text(d,0),"AB"));release(d);
+        std::string de=uslt(0,std::string("a")+char(0xff)+char(0)+char(0xe1));
+        d=parse_emb(de,true,true);
+        assert(!strcmp(text(d,0),"aÿá"));release(d);
+        puts("PASS USLT UTF8, Latin1, UTF16 inherited BOM and frame unsync");
+    }
+    {
+        std::string s(1,char(3)); s+="eng";s+=char(2);s+=char(1);s+='\0';
+        sylt_entry(s,"\n渡",1000); sylt_entry(s,"口 ",1500);sylt_entry(s,"test",2000);
+        sylt_entry(s,"\nnext",3000);
+        auto d=parse_emb(s,true,false,true);
+        assert(!d.unsynced && d.line_count==2 && d.word_count==4 && !strcmp(text(d,0),"渡口 test"));
+        assert(d.words[0].end_ms==500 && d.words[1].end_ms==1000 && d.words[2].end_ms==2000);
+        auto cur=at(d,0,1750);
+        assert(cur.word_timed && cur.active_word_begin==3 && cur.active_word_progress_permille==500);
+        release(d);
+        s=std::string(1,char(3))+"eng";s+=char(2);s+=char(1);s+='\0';
+        sylt_entry(s,"line one",500); sylt_entry(s,"line two",1000);
+        d=parse_emb(s,true,false,true);
+        assert(d.line_count==2 && !strcmp(text(d,1),"line two")); release(d);
+        s[4]=1;
+        assert(lyrics_parse_embedded(s.data(),s.size(),true,false,true,&d)==ESP_ERR_NOT_SUPPORTED);
+        assert(live.empty()); puts("PASS SYLT true millisecond words, newline grouping, per-entry fallback and MPEG-frame refusal");
+    }
+    {
+        std::string s(1,char(3)); s+="eng";s+=char(2);s+=char(1);s+='\0';
+        sylt_entry(s,"\nA",1000);sylt_entry(s,"B",1200);
+        LyricsDocument d={};
+        fail_at=alloc_calls+2; // optional word pool
+        assert(lyrics_parse_embedded(s.data(),s.size(),true,false,true,&d)==ESP_OK);
+        fail_at=0; assert(d.word_count==0&&!strcmp(text(d,0),"AB"));release(d);
+        fail_at=alloc_calls+1;
+        assert(lyrics_parse_embedded(s.data(),s.size(),true,false,true,&d)==ESP_ERR_NO_MEM);
+        fail_at=0; assert(live.empty());
+        s.pop_back();
+        assert(lyrics_parse_embedded(s.data(),s.size(),true,false,true,&d)==ESP_ERR_INVALID_RESPONSE);
+        assert(live.empty());
+        std::string long_text(160,'a');d=parse_emb(long_text);
+        assert(d.unsynced && d.line_count==6 && strlen(text(d,0))==28);release(d);
+        puts("PASS embedded allocation failures, malformed SYLT, plain long-row wrapping");
     }
 
 }

@@ -1,6 +1,7 @@
 #include "media_metadata.h"
 #include "storage_io.h"
 #include "media_ogg_opus.h"
+#include "media_riff_id3.h"
 
 #include <ctype.h>
 #include <limits.h>
@@ -769,7 +770,8 @@ static bool id3_add_lyrics_ref(
     MediaMetadataBuildV2 *metadata
 )
 {
-    if (frame_id == nullptr || file == nullptr || metadata == nullptr || payload_size < 4U) {
+    if (frame_id == nullptr || file == nullptr || metadata == nullptr || payload_size < 4U ||
+        payload_size > 256U*1024U || metadata->lyrics_count>=32U) {
         return true;
     }
     const size_t fixed_prefix = (strcmp(frame_id, "SYLT") == 0 || strcmp(frame_id, "SLT") == 0) ? 6U : 4U;
@@ -802,14 +804,14 @@ static bool id3_add_lyrics_ref(
         (unsynchronised ? MEDIA_LYRICS_REF_NEEDS_ID3_UNSYNC_V2 : MEDIA_LYRICS_REF_NONE_V2);
     if (lyrics.language == nullptr || !add_lyrics_owned(metadata, &lyrics)) {
         heap_caps_free(lyrics.language);
-        return false;
+        return true; // optional locator: retain all other metadata
     }
     return true;
 }
 
-static esp_err_t parse_id3(FILE *file, uint64_t file_size, MediaMetadataBuildV2 *metadata)
+static esp_err_t parse_id3(FILE *file, uint64_t file_size, MediaMetadataBuildV2 *metadata, uint64_t base = 0U)
 {
-    if (file == nullptr || metadata == nullptr || !seek_u64(file, 0U)) {
+    if (file == nullptr || metadata == nullptr || base > file_size || file_size-base < 10U || !seek_u64(file, base)) {
         return ESP_ERR_INVALID_ARG;
     }
     uint8_t header[10] = {};
@@ -835,11 +837,11 @@ static esp_err_t parse_id3(FILE *file, uint64_t file_size, MediaMetadataBuildV2 
     }
 
     const uint32_t tag_size = read_synchsafe_u28(&header[6]);
-    const uint64_t tag_end = 10ULL + tag_size;
+    const uint64_t tag_end = base + 10ULL + tag_size;
     if (tag_end > file_size) {
         return ESP_ERR_INVALID_SIZE;
     }
-    uint64_t cursor = 10U;
+    uint64_t cursor = base + 10U;
 
     if (version >= 3U && (flags & 0x40U) != 0U) {
         uint8_t size_bytes[4] = {};
@@ -1114,10 +1116,10 @@ static esp_err_t apply_vorbis_comment(
     const uint64_t value_offset = comment_offset + key_length + 1U;
     const uint32_t value_size = comment_length - static_cast<uint32_t>(key_length + 1U);
 
-    const bool lyrics_unsynced = vorbis_key_equals(prefix, "LYRICS") || vorbis_key_equals(prefix, "UNSYNCEDLYRICS");
-    const bool lyrics_synced = vorbis_key_equals(prefix, "SYNCEDLYRICS");
+    const bool lyrics_unsynced = vorbis_key_equals(prefix, "LYRICS") || vorbis_key_equals(prefix, "UNSYNCEDLYRICS") || vorbis_key_equals(prefix, "UNSYNCED LYRICS");
+    const bool lyrics_synced = vorbis_key_equals(prefix, "SYNCEDLYRICS") || vorbis_key_equals(prefix, "SYNCED LYRICS");
     if (lyrics_unsynced || lyrics_synced) {
-        if (value_size == 0U) {
+        if (value_size == 0U || value_size > 256U*1024U || metadata->lyrics_count>=32U) {
             return ESP_OK;
         }
         MediaMetadataLyricsBuildV2 lyrics = {};
@@ -1129,7 +1131,7 @@ static esp_err_t apply_vorbis_comment(
         lyrics.encoding = MediaLyricsEncodingV2::Utf8;
         if (lyrics.language == nullptr || !add_lyrics_owned(metadata, &lyrics)) {
             heap_caps_free(lyrics.language);
-            return ESP_ERR_NO_MEM;
+            return ESP_OK; // optional lyric locator must not discard metadata
         }
         return ESP_OK;
     }
@@ -1307,7 +1309,7 @@ static esp_err_t media_metadata_scan_open_file_common_v2(
     }
     media_metadata_build_release(out_metadata);
 
-    if (format != MediaFormat::FLAC && format != MediaFormat::MP3 && format != MediaFormat::OPUS) {
+    if (format != MediaFormat::FLAC && format != MediaFormat::MP3 && format != MediaFormat::OPUS && format != MediaFormat::WAV) {
         out_metadata->metadata_flags |= MEDIA_TRACK_META_SCANNED_V2;
         const bool lrc_ok = external_lrc_resolved
             ? add_resolved_external_lrc(external_lrc_path, out_metadata)
@@ -1323,6 +1325,19 @@ static esp_err_t media_metadata_scan_open_file_common_v2(
         ret = parse_flac_vorbis(file, file_size, out_metadata);
     } else if (format == MediaFormat::OPUS) {
         ret = parse_opus_tags(file, file_size, out_metadata);
+    } else if (format == MediaFormat::WAV) {
+        MediaRiffId3Range id3{};
+        if (media_riff_find_id3(file_size,[&](uint64_t off,uint8_t *buf,size_t n) {
+                return seek_u64(file,off) && fread(buf,1,n,file)==n;
+            },&id3)) {
+            ret=parse_id3(file,id3.offset+id3.size,out_metadata,id3.offset);
+            // A broken optional WAV tag must not lose the basic record or
+            // prevent a separate cover scan. Discard partial tag information.
+            if (ret!=ESP_OK) {
+                media_metadata_build_release(out_metadata);
+                ret=ESP_OK;
+            }
+        }
     } else {
         ret = parse_id3(file, file_size, out_metadata);
     }
@@ -1385,7 +1400,7 @@ esp_err_t media_metadata_scan_file_v2(
         return ESP_ERR_TIMEOUT;
     }
 
-    if (format != MediaFormat::FLAC && format != MediaFormat::MP3 && format != MediaFormat::OPUS) {
+    if (format != MediaFormat::FLAC && format != MediaFormat::MP3 && format != MediaFormat::OPUS && format != MediaFormat::WAV) {
         return media_metadata_scan_open_file_v2(nullptr, path, format, file_size, out_metadata);
     }
 

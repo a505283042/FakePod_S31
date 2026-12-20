@@ -58,6 +58,7 @@ struct LyricsWindowSnapshot
     uint32_t catalog_generation = 0;
     uint32_t track_index = UINT32_MAX;
     bool is_nas = false;
+    bool unsynced = false; // manual page, no playback-synchronized line
     uint32_t line_count = 0;
     uint32_t current_line_index = UINT32_MAX;
     LyricsWindowLine lines[LYRICS_VIEW_WINDOW_LINES] = {};
@@ -93,7 +94,7 @@ bool lyrics_service_request_track(uint32_t track_index);
 bool lyrics_service_get_window(uint32_t track_index, uint64_t position_ms,
                                LyricsWindowSnapshot *out_snapshot,
                                uint8_t variant = LYRICS_USE_DISPLAY_MODE,
-                               LyricsWindowExtras *extras = nullptr);
+                               LyricsWindowExtras *extras = nullptr, uint32_t manual_page = 0U);
 
 const char *lyrics_load_state_name_cn(LyricsLoadState state);
 
