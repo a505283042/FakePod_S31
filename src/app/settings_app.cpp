@@ -977,18 +977,17 @@ static void line_direct_click_cb(lv_event_t *event)
 struct OutputModeChoice {
     DeviceAudioOutputMode mode;
     const char *name;
-    const char *detail;
 };
 static constexpr OutputModeChoice kOutputModeChoices[] = {
-    {DeviceAudioOutputMode::NormalHeadphones, "耳机(低)", "0.50 Vrms"},
-    {DeviceAudioOutputMode::MediumHeadphones, "耳机(中)", "1.00 Vrms"},
-    {DeviceAudioOutputMode::HighImpedanceHeadphones, "耳机(高)", "1.41 Vrms"},
-    {DeviceAudioOutputMode::LineOut, "线路输出", "1.73 Vrms"},
+    {DeviceAudioOutputMode::NormalHeadphones, "低阻耳机"},
+    {DeviceAudioOutputMode::MediumHeadphones, "中阻耳机"},
+    {DeviceAudioOutputMode::HighImpedanceHeadphones, "高阻耳机"},
+    {DeviceAudioOutputMode::LineOut, "线路输出"},
 };
 
 static const char *output_mode_short_name(DeviceAudioOutputMode mode)
 {
-    if (mode == DeviceAudioOutputMode::LineDirect) return "线路直通";
+    if (mode == DeviceAudioOutputMode::LineDirect) mode = DeviceAudioOutputMode::LineOut;
     for (const auto &choice : kOutputModeChoices) {
         if (choice.mode == mode) return choice.name;
     }
@@ -1049,24 +1048,27 @@ static void sound_mode_click_cb(lv_event_t *event)
     lv_obj_add_flag(g_output_mode_menu, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_add_event_cb(g_output_mode_menu, output_mode_menu_cancel_cb, LV_EVENT_CLICKED, nullptr);
 
-    constexpr int16_t menu_width = 290;
-    constexpr int16_t option_height = 58;
+    constexpr int16_t menu_width = 212;
+    constexpr int16_t option_height = 54;
     constexpr int16_t menu_pad = 6;
-    constexpr int16_t menu_height = 4 * option_height + 2 * menu_pad;
+    constexpr int16_t menu_border = 1;
+    constexpr int16_t menu_height =
+        sizeof(kOutputModeChoices) / sizeof(kOutputModeChoices[0]) * option_height +
+        2 * (menu_pad + menu_border);
     // Align the popover with the right side of the output row, directly below it.
     int32_t menu_y = kDetailRowHeight + 4 - g_detail_scroll_y;
     if (menu_y < 4) menu_y = 4;
-    if (menu_y + menu_height > kContentHeight) menu_y = kContentHeight - menu_height;
+    if (menu_y + menu_height + 4 > kContentHeight) menu_y = kContentHeight - menu_height - 4;
     lv_obj_t *panel = lv_obj_create(g_output_mode_menu);
     if (panel == nullptr) { close_output_mode_menu(); return; }
     ui_common_lock_object(panel);
     lv_obj_set_size(panel, menu_width, menu_height);
-    lv_obj_set_pos(panel, kContentWidth - menu_width, menu_y);
-    lv_obj_set_style_radius(panel, 14, 0);
-    lv_obj_set_style_border_width(panel, 1, 0);
+    lv_obj_set_pos(panel, kContentWidth - menu_width - 8, menu_y);
+    lv_obj_set_style_radius(panel, 12, 0);
+    lv_obj_set_style_border_width(panel, menu_border, 0);
     lv_obj_set_style_border_color(panel, lv_color_hex(kRowBorderRgb), 0);
     lv_obj_set_style_pad_all(panel, 0, 0);
-    lv_obj_set_style_bg_color(panel, lv_color_hex(kBgRgb), 0);
+    lv_obj_set_style_bg_color(panel, lv_color_hex(kRowRgb), 0);
     lv_obj_set_style_bg_opa(panel, LV_OPA_COVER, 0);
     lv_obj_remove_flag(panel, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_add_flag(panel, LV_OBJ_FLAG_CLICKABLE);
@@ -1078,23 +1080,21 @@ static void sound_mode_click_cb(lv_event_t *event)
         lv_obj_t *row = lv_obj_create(panel);
         if (row == nullptr) { close_output_mode_menu(); return; }
         ui_common_lock_object(row);
-        lv_obj_set_size(row, menu_width - 2 * menu_pad, option_height - 4);
+        lv_obj_set_size(row, menu_width - 2 * (menu_pad + menu_border), option_height - 4);
         lv_obj_set_pos(row, menu_pad, menu_pad + static_cast<int16_t>(i) * option_height);
-        lv_obj_set_style_radius(row, 10, 0);
+        lv_obj_set_style_radius(row, 8, 0);
         lv_obj_set_style_border_width(row, 0, 0);
         lv_obj_set_style_pad_all(row, 0, 0);
-        lv_obj_set_style_bg_color(row, lv_color_hex(kRowRgb), 0);
-        lv_obj_set_style_bg_opa(row, LV_OPA_COVER, 0);
+        lv_obj_set_style_bg_color(row, lv_color_hex(0x20354B), 0);
+        lv_obj_set_style_bg_opa(row, selected ? LV_OPA_COVER : LV_OPA_TRANSP, 0);
         lv_obj_remove_flag(row, LV_OBJ_FLAG_SCROLLABLE);
         lv_obj_add_flag(row, LV_OBJ_FLAG_CLICKABLE);
         lv_obj_add_event_cb(row, output_mode_choice_click_cb, LV_EVENT_CLICKED,
             reinterpret_cast<void *>(static_cast<uintptr_t>(i)));
-        lv_obj_t *name = make_label(row, choice.name, selected ? kAccentRgb : kHeaderRgb);
-        lv_obj_t *detail = make_label(row, choice.detail, selected ? kAccentRgb : kValueRgb,
-            LV_TEXT_ALIGN_RIGHT);
-        if (name == nullptr || detail == nullptr) { close_output_mode_menu(); return; }
-        lv_obj_align(name, LV_ALIGN_LEFT_MID, 12, 0);
-        lv_obj_align(detail, LV_ALIGN_RIGHT_MID, -12, 0);
+        lv_obj_t *name = make_label(row, choice.name, selected ? kAccentRgb : kHeaderRgb,
+            LV_TEXT_ALIGN_CENTER);
+        if (name == nullptr) { close_output_mode_menu(); return; }
+        lv_obj_center(name);
     }
     settings_update_vertical_adjust_channel();
     lv_obj_move_foreground(g_output_mode_menu);
@@ -1102,22 +1102,31 @@ static void sound_mode_click_cb(lv_event_t *event)
 
 static void create_audio_output_control(const DeviceSettingsSnapshot &settings)
 {
-    char value[48] = {};
-    snprintf(value, sizeof(value), "%s %s", output_mode_short_name(settings.audio_output_mode), LV_SYMBOL_DOWN);
     lv_obj_t *value_label = create_row(
         detail_parent(),
         detail_row_y(0),
         kDetailRowHeight,
         "输出模式",
-        value,
+        output_mode_short_name(settings.audio_output_mode),
         SettingsDetailIcon::AudioOutput,
         true,
         sound_mode_click_cb,
         nullptr);
     g_detail_values[0] = value_label;
     if (value_label != nullptr) {
-        lv_obj_set_width(value_label, 185);
+        lv_obj_set_width(value_label, 166);
         lv_obj_set_style_text_color(value_label, lv_color_hex(kAccentRgb), 0);
+        // Keep the arrow separate: the configurable Chinese UI font may not
+        // contain LVGL's private-use symbol glyph.
+        lv_obj_t *arrow = lv_label_create(lv_obj_get_parent(value_label));
+        if (arrow != nullptr) {
+            lv_label_set_text(arrow, LV_SYMBOL_DOWN);
+            lv_obj_set_style_text_font(arrow, lv_font_default(), 0);
+            lv_obj_set_style_text_color(arrow, lv_color_hex(kAccentRgb), 0);
+            lv_obj_remove_flag(arrow, LV_OBJ_FLAG_CLICKABLE);
+            lv_obj_align(arrow, LV_ALIGN_RIGHT_MID, -12, 0);
+            lv_obj_align(value_label, LV_ALIGN_RIGHT_MID, -40, 0);
+        }
     }
 }
 
