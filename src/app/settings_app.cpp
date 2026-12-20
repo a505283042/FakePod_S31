@@ -1414,8 +1414,17 @@ static void usb_tf_runtime_enter_task(void *)
     {
         const esp_err_t service_ret = usb_storage_service_start();
         if (service_ret != ESP_OK) {
-            ESP_LOGE(TAG, "运行时启动USB MSC失败：%s；尝试恢复普通TF挂载",
+            ESP_LOGE(TAG, "运行时启动USB MSC失败：%s",
                 esp_err_to_name(service_ret));
+            if (usb_storage_service_has_raw_owner()) {
+                // Startup rollback did not release the raw owner: never remount VFS.
+                storage_io_finish_usb_handoff(true);
+                storage_exclusive = false;
+                usb_runtime_overlay_set_status("请重启设备", 0xE28A8A);
+                ESP_LOGE(TAG, "MSC启动回滚仍持有TF；继续封锁普通TF访问，请重启");
+                vTaskDelete(nullptr);
+                return;
+            }
             const esp_err_t remount_ret = sdcard_init();
             if (remount_ret != ESP_OK) {
                 ESP_LOGE(TAG, "USB启动失败后TF重新挂载也失败：%s", esp_err_to_name(remount_ret));
@@ -1512,7 +1521,7 @@ static void usb_tf_runtime_return_task(void *)
     usb_runtime_overlay_set_status("恢复存储卡", 0xC7D5E8);
 
     // 正常 V3.5 路径由 MSC owner=APP 自动进入；手动按钮只作为兜底。
-    // 先让 deferred writes 落盘并删除 LUN，再把 USB descriptor 收缩为 CDC-only，
+    // 先让 deferred writes 落盘并删除 LUN，再停止 OTG MSC 服务，
     // 最后把同一张卡交回 FakePod VFS；两个 TF owner 在任何时刻都不会并存。
     const esp_err_t stop_ret = usb_storage_service_stop();
     if (stop_ret != ESP_OK) {
@@ -1605,7 +1614,7 @@ static void usb_tf_runtime_return_task(void *)
     usb_storage_service_finish_runtime_return(true);
     g_usb_transition_pending = false;
     usb_runtime_overlay_destroy();
-    ESP_LOGI(TAG, "USB MSC热归还完成：/sdcard 已恢复，USB目标=CDC-only，last_link=%lu Mbps，Catalog generation=%lu tracks=%u",
+    ESP_LOGI(TAG, "USB MSC热归还完成：/sdcard 已恢复，USB目标=OTG停止，last_link=%lu Mbps，Catalog generation=%lu tracks=%u",
         static_cast<unsigned long>(usb_storage_service_last_speed_mbps()),
         static_cast<unsigned long>(media_catalog_v2_generation()),
         static_cast<unsigned>(media_library_get_count()));

@@ -11,7 +11,7 @@
 | test_nas_folder_count.py | NAS 目录计数 |
 | test_nas_server_playback_bind.py | NAS 服务器切换后的播放绑定 |
 | test_remote_power.py | BLE 状态发送节流 |
-| test_usb_hs_cdc_return.py | S31 单 DAC HS/FS CDC-only 描述符、实际协商速率、MSC 安全弹出及重复进入 |
+| test_usb_route_lifecycle.py | S31 单 DAC 原生 HS MSC-only、实际协商速率、TF 独占/异常回滚及重复进入 |
 
 从项目根目录运行，例如：
 

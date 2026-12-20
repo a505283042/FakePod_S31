@@ -4,7 +4,7 @@
 
 以 460×460 AMOLED 圆角屏为核心，全部操作围绕触摸、两个实体键、体感手势完成。
 
-固件版本单一入口见 [src/system/app_build_info.h](src/system/app_build_info.h)，当前为 **R149.4**。
+固件版本单一入口见 [src/system/app_build_info.h](src/system/app_build_info.h)，当前为 **R149.5**。
 
 ---
 
@@ -44,10 +44,10 @@
 | 图片浏览 | 扫描 SD 卡内 JPG / PNG，翻页浏览 |
 | 系统 | 锁屏 / AOD 息屏 / 全黑熄屏、亮度、自动熄屏、输出模式（普通耳机 / 高阻耳机 / 线路输出）、辅助键模式 |
 | 交互 | 触摸手势、电源键（AXP2101 PWRKEY）、辅助键 K1、体感翻转与双击、BLE 遥控 / BLE 手柄 |
-| 连接 | USB TinyUSB MSC + CDC：电脑直接管理 TF 卡；BLE 双角色（手机 GATT 外设 / 手柄 HID 主机，运行期互斥） |
+| 连接 | USB S31 原生 HS MSC-only：电脑直接管理 TF 卡；BLE 双角色（手机 GATT 外设 / 手柄 HID 主机，运行期互斥） |
 | 电源 | AXP2101 电池电压/电量采集、上下电时序、机身姿态检测、关机前保存现场 |
 
-**R149.4 单 DAC USB 兼容修复：** 保持旧板 Type-C 正反插，无 GPIO1 选择器或双 DAC 改动。原厂 S31 HS MSC+CDC 描述符用于文件管理，退出时同时提供 FS 64B / HS 512B 的 CDC-only Bulk 描述符，接口 0/1 和 COM 端点编号不变。运行期 U 盘界面显示实际协商速率，归还日志保留 last_link；FIFO 仍为 8 KiB，SDMMC 仍为 40MHz/4-bit。
+**R149.5 单 DAC S31 Native HS MSC-only：** 与双 DAC DUAL.4 共用原生 S31 HS MSC-only 协议、安全交接及实际速率诊断，保持旧板 Type-C 正反插（无 GPIO1 选择器）。数据方向仅枚举 U 盘，安全弹出后停止 OTG，不再保留 CDC COM；需要下载或串口时反插至原生 USB Serial/JTAG 方向。FIFO 仍为 8 KiB，SDMMC 仍为 40MHz/4-bit。使用独立生成配置 `sdkconfig.fakepod_s31_native_hs_msc`，避免继承旧 CDC 配置。
 
 完整操作说明见 [FakePod 使用操作说明](FakePod_使用操作说明.md)，视频手势见 [视频播放操作说明](视频播放操作说明.md)。
 
@@ -67,7 +67,7 @@
 | 电源管理 | AXP2101，I²C0（`0x34`）；电源键直连 PWRKEY，电池采集内置 |
 | RTC | PCF85063，I²C0（`0x51`） |
 | 存储 | TF 卡，SDMMC 4-bit |
-| USB | S31 原生 HS MSC+CDC（TF 卡/日志），安全弹出后 HS/FS CDC-only；串口/数据仍由 Type-C 正反插选择 |
+| USB | S31 原生 HS MSC-only（TF 卡）；安全弹出停止 OTG，串口/数据仍由 Type-C 正反插选择 |
 | 麦克风 | PDM，I²S0 |
 
 ## 引脚速查
@@ -167,7 +167,7 @@ pio device monitor
 - `platform = symlink://./platform/espressif32_s31`：本地补丁平台，在 `platform.py`、`builder/main.py`、`builder/frameworks/espidf.py` 中补充 `esp32s31` 与 RISC-V 工具链分支。
 - **必须使用 `symlink://`**。`file://` 会被 PlatformIO 按内容哈希缓存旧副本，导致补丁不生效。
 - `board_build.esp-idf.sdkconfig_path = sdkconfig.fakepod_s31`（由 `sdkconfig.defaults;sdkconfig.ble.defaults` 生成）。
-- `sdkconfig.defaults` 关键项：320MHz、DIO/80MHz/16MB、16MB Octal PSRAM（200MHz）、`CONFIG_SPIRAM_USE_MALLOC`、AVI 之外的其他解封装器全部关闭、TinyUSB MSC+CDC、NimBLE 双角色、BLE Central + GATT Client（esp_hid 主机侧需要）。
+- `sdkconfig.defaults` 关键项：320MHz、DIO/80MHz/16MB、16MB Octal PSRAM（200MHz）、`CONFIG_SPIRAM_USE_MALLOC`、AVI 之外的其他解封装器全部关闭、S31 原生 HS MSC-only、NimBLE 双角色、BLE Central + GATT Client（esp_hid 主机侧需要）。
 - LVGL 使用内置 TLSF，128KB pool 强制落在 PSRAM（见 [src/CMakeLists.txt](src/CMakeLists.txt)）。
 - `esp_lcd_panel_rgb.c` 单独使用 `-O0`，规避 GCC 在 IRA 阶段的问题；本项目实际走 QSPI CO5300，不使用 RGB 数据路径。
 - GCC 15 对带默认成员初始值的结构体 `memset` 产生新告警，已用 `-Wno-error=class-memaccess` 降级。
