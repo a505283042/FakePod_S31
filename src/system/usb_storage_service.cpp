@@ -2,6 +2,9 @@
 
 #include <stdint.h>
 #include <stdlib.h>
+#include <atomic>
+
+#include "sdkconfig.h"
 
 #include "driver/sdmmc_host.h"
 #include "esp_log.h"
@@ -10,71 +13,44 @@
 #include "sdmmc_cmd.h"
 #include "tinyusb.h"
 #include "tinyusb_default_config.h"
-#include "tinyusb_cdc_acm.h"
-#include "tinyusb_console.h"
 #include "tinyusb_msc.h"
 #include "tusb.h"
 
 #include "board_pins.h"
 
+// This hardware branch must never silently inherit the old S3/MSC+CDC config.
+// esp_tinyusb 3.0.1 supplies native HS (512 B) and FS (64 B) MSC descriptors.
+#if !CONFIG_IDF_TARGET_ESP32S31 || !TUD_OPT_HIGH_SPEED
+#error "R149.5 requires ESP32-S31 Native USB High-Speed"
+#endif
+#if !CONFIG_TINYUSB_MSC_ENABLED || CONFIG_TINYUSB_CDC_ENABLED || (CFG_TUD_MSC != 1) || CFG_TUD_CDC || \
+    CFG_TUD_MTP || CFG_TUD_HID || CFG_TUD_MIDI || CFG_TUD_VENDOR || CFG_TUD_ECM_RNDIS || \
+    CFG_TUD_NCM || CFG_TUD_DFU || CFG_TUD_DFU_RUNTIME || CFG_TUD_BTH
+#error "R149.5 requires TinyUSB MSC-only; regenerate sdkconfig.fakepod_s31_bt_native_hs_msc"
+#endif
+static_assert(CONFIG_TINYUSB_MSC_BUFSIZE >= 512 && CONFIG_TINYUSB_MSC_BUFSIZE % 512 == 0,
+    "MSC FIFO must be aligned to 512-byte sectors/HS Bulk packets");
+
 namespace {
 
 static const char *TAG = "USB存储";
-
-enum class TinyUsbProfile : uint8_t {
-    None = 0,
-    CompositeMscCdc,
-    CdcOnly,
-};
 
 static sdmmc_card_t *g_card = nullptr;
 static sdmmc_host_t g_host = {};
 static bool g_host_initialized = false;
 static tinyusb_msc_storage_handle_t g_storage = nullptr;
 static bool g_tinyusb_installed = false;
-static TinyUsbProfile g_tinyusb_profile = TinyUsbProfile::None;
-static bool g_cdc_initialized = false;
-static bool g_console_redirected = false;
 static bool g_active = false;
+static constexpr uint32_t kUsbDisconnectMs = 120U;
 static volatile bool g_runtime_transitioning = false;
 static volatile bool g_host_seen = false;
 static volatile bool g_host_attached = false;
+// Keep the last real enumeration speed for diagnostics after OTG stops.
+static std::atomic<uint32_t> g_last_link_speed_mbps{0U};
 static volatile bool g_host_ejected = false;
 static volatile bool g_auto_return_requested = false;
 static TickType_t g_service_start_tick = 0;
 static TickType_t g_host_release_tick = 0;
-
-// V3.5: MSC 退出后仍留在 USB-OTG/TinyUSB，不再尝试回切内建 USB Serial/JTAG。
-// 重新枚举时使用 CDC-only configuration descriptor，把 Windows 中残留的灰色磁盘接口彻底移除。
-// CDC 保持 interface 0/1 和原默认端点 0x81/0x02/0x82，尽量让 Windows 沿用原 COM 号。
-enum : uint8_t {
-    kCdcControlInterface = 0,
-    kCdcDataInterface,
-    kCdcInterfaceCount,
-};
-
-static constexpr uint16_t kCdcOnlyConfigLen = TUD_CONFIG_DESC_LEN + TUD_CDC_DESC_LEN;
-static const uint8_t k_cdc_only_fs_descriptor[] = {
-    TUD_CONFIG_DESCRIPTOR(
-        1,
-        kCdcInterfaceCount,
-        0,
-        kCdcOnlyConfigLen,
-        0,
-        100),
-    TUD_CDC_DESCRIPTOR(
-        kCdcControlInterface,
-        4,
-        0x81,
-        8,
-        0x02,
-        0x82,
-        64),
-};
-
-static_assert(
-    sizeof(k_cdc_only_fs_descriptor) == kCdcOnlyConfigLen,
-    "CDC-only USB descriptor length mismatch");
 
 static void raw_sd_cleanup()
 {
@@ -147,13 +123,20 @@ static void tinyusb_device_event_cb(tinyusb_event_t *event, void *)
     if (event == nullptr) return;
 
     switch (event->id) {
-        case TINYUSB_EVENT_ATTACHED:
+        case TINYUSB_EVENT_ATTACHED: {
+            // Attach is emitted by esp_tinyusb's tud_mount_cb(), after enumeration.
+            const auto speed = tud_speed_get();
+            const uint32_t mbps = speed == TUSB_SPEED_HIGH ? 480U :
+                speed == TUSB_SPEED_FULL ? 12U : 0U;
+            g_last_link_speed_mbps.store(mbps, std::memory_order_relaxed);
             g_host_seen = true;
             g_host_attached = true;
             g_host_ejected = false;
             g_host_release_tick = 0;
-            ESP_LOGI(TAG, "USB Host已连接并完成配置");
+            ESP_LOGI(TAG, "USB Host已连接并完成配置：link=%lu Mbps",
+                static_cast<unsigned long>(mbps));
             break;
+        }
         case TINYUSB_EVENT_DETACHED:
             g_host_seen = true;
             g_host_attached = false;
@@ -204,96 +187,45 @@ static void storage_event_cb(
     }
 }
 
-static esp_err_t ensure_tinyusb_cdc_console()
+static esp_err_t uninstall_tinyusb_profile()
 {
-    if (!g_tinyusb_installed) return ESP_ERR_INVALID_STATE;
-
-    if (!g_cdc_initialized) {
-        tinyusb_config_cdcacm_t cdc_cfg = {};
-        cdc_cfg.cdc_port = TINYUSB_CDC_ACM_0;
-
-        const esp_err_t cdc_ret = tinyusb_cdcacm_init(&cdc_cfg);
-        if (cdc_ret != ESP_OK) {
-            ESP_LOGE(TAG, "TinyUSB CDC初始化失败：%s", esp_err_to_name(cdc_ret));
-            return cdc_ret;
-        }
-        g_cdc_initialized = true;
-    }
-
-    if (!g_console_redirected) {
-        const esp_err_t console_ret = tinyusb_console_init(TINYUSB_CDC_ACM_0);
-        if (console_ret != ESP_OK) {
-            ESP_LOGE(TAG, "TinyUSB CDC控制台重定向失败：%s", esp_err_to_name(console_ret));
-            return console_ret;
-        }
-        g_console_redirected = true;
-    }
-
+    if (!g_tinyusb_installed) return ESP_OK;
+    const esp_err_t ret = tinyusb_driver_uninstall();
+    if (ret != ESP_OK) return ret;
+    g_tinyusb_installed = false;
     return ESP_OK;
 }
 
-static esp_err_t reinstall_tinyusb_profile(TinyUsbProfile target_profile)
+static esp_err_t install_tinyusb_msc()
 {
-    if (target_profile == TinyUsbProfile::None) return ESP_ERR_INVALID_ARG;
-
-    if (g_tinyusb_installed) {
-        // console_deinit 必须先于 CDC/Device Stack；否则 stdout/stderr 仍指向即将销毁的 VFS。
-        if (g_console_redirected) {
-            const esp_err_t console_ret = tinyusb_console_deinit(TINYUSB_CDC_ACM_0);
-            if (console_ret != ESP_OK) {
-                ESP_LOGW(TAG, "TinyUSB CDC控制台解除重定向失败：%s；继续重枚举",
-                    esp_err_to_name(console_ret));
-            }
-            g_console_redirected = false;
-        }
-
-        if (g_cdc_initialized) {
-            const esp_err_t cdc_ret = tinyusb_cdcacm_deinit(TINYUSB_CDC_ACM_0);
-            if (cdc_ret != ESP_OK) {
-                ESP_LOGW(TAG, "TinyUSB CDC反初始化失败：%s；继续重枚举",
-                    esp_err_to_name(cdc_ret));
-            }
-            g_cdc_initialized = false;
-        }
-
-        const esp_err_t uninstall_ret = tinyusb_driver_uninstall();
-        if (uninstall_ret != ESP_OK) {
-            ESP_LOGE(TAG, "TinyUSB设备卸载失败：%s", esp_err_to_name(uninstall_ret));
-            return uninstall_ret;
-        }
-        g_tinyusb_installed = false;
-        g_tinyusb_profile = TinyUsbProfile::None;
-
-        // 给 Windows 一个明确的断开窗口，保证旧 configuration interfaces 被真正撤销。
-        vTaskDelay(pdMS_TO_TICKS(120));
-    }
-
-    tinyusb_config_t tusb_cfg = TINYUSB_DEFAULT_CONFIG(tinyusb_device_event_cb);
-    if (target_profile == TinyUsbProfile::CdcOnly) {
-        tusb_cfg.descriptor.full_speed_config = k_cdc_only_fs_descriptor;
-    }
-
-    esp_err_t ret = tinyusb_driver_install(&tusb_cfg);
+    if (g_tinyusb_installed) return ESP_ERR_INVALID_STATE;
+    // Single native HS OTG port; the driver chooses S31's UTMI PHY and uses
+    // its official HS/FS MSC-only descriptors. No CDC and no console redirect.
+    tinyusb_config_t tusb_cfg = TINYUSB_CONFIG_HIGH_SPEED(tinyusb_device_event_cb, nullptr);
+    ESP_LOGI(TAG, "S31 Native HS MSC-only：FIFO=%uB，HS/FS Bulk=512/64B",
+        static_cast<unsigned>(CONFIG_TINYUSB_MSC_BUFSIZE));
+    const esp_err_t ret = tinyusb_driver_install(&tusb_cfg);
     if (ret != ESP_OK) {
-        ESP_LOGE(TAG, "TinyUSB %s安装失败：%s",
-            target_profile == TinyUsbProfile::CdcOnly ? "CDC-only" : "MSC+CDC",
-            esp_err_to_name(ret));
+        ESP_LOGE(TAG, "TinyUSB HS MSC安装失败：%s", esp_err_to_name(ret));
         return ret;
     }
     g_tinyusb_installed = true;
-    g_tinyusb_profile = target_profile;
-
-    ret = ensure_tinyusb_cdc_console();
-    if (ret != ESP_OK) {
-        ESP_LOGE(TAG, "TinyUSB %s控制台建立失败：%s",
-            target_profile == TinyUsbProfile::CdcOnly ? "CDC-only" : "MSC+CDC",
-            esp_err_to_name(ret));
-        return ret;
-    }
-
-    ESP_LOGI(TAG, "USB已重枚举为%s",
-        target_profile == TinyUsbProfile::CdcOnly ? "CDC-only（无磁盘接口）" : "MSC+CDC");
     return ESP_OK;
+}
+
+// Call only after deleting the MSC storage/LUN (or before creating one).
+// The legacy board routes USB using Type-C orientation, without a GPIO selector.
+static esp_err_t shutdown_tinyusb_msc()
+{
+    const bool was_installed = g_tinyusb_installed;
+    if (was_installed) (void)tud_disconnect();
+    const esp_err_t ret = uninstall_tinyusb_profile();
+    if (was_installed) vTaskDelay(pdMS_TO_TICKS(kUsbDisconnectMs));
+    if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "TinyUSB卸载失败：%s；TF已释放，USB异常时请重启",
+            esp_err_to_name(ret));
+    }
+    return ret;
 }
 
 static esp_err_t delete_storage_after_host_release()
@@ -319,18 +251,29 @@ static esp_err_t delete_storage_after_host_release()
 
 } // namespace
 
+bool usb_storage_service_has_raw_owner()
+{
+    return g_storage != nullptr || g_card != nullptr || g_host_initialized;
+}
+
 esp_err_t usb_storage_service_start()
 {
     if (g_active) return ESP_OK;
+    if (usb_storage_service_has_raw_owner()) return ESP_ERR_INVALID_STATE;
+    // The runtime transition gate may already be held by the caller. It is
+    // expected, not an error. Retry cleanup of any previous OTG driver.
+    esp_err_t ret = shutdown_tinyusb_msc();
+    if (ret != ESP_OK) return ret;
 
     g_host_seen = false;
     g_host_attached = false;
     g_host_ejected = false;
     g_auto_return_requested = false;
-    g_service_start_tick = xTaskGetTickCount();
+    g_service_start_tick = 0;
     g_host_release_tick = 0;
+    g_last_link_speed_mbps.store(0U, std::memory_order_relaxed);
 
-    esp_err_t ret = raw_sd_init();
+    ret = raw_sd_init();
     if (ret != ESP_OK) return ret;
 
     tinyusb_msc_storage_config_t storage_cfg = {};
@@ -341,58 +284,51 @@ esp_err_t usb_storage_service_start()
     storage_cfg.medium.card = g_card;
 
     // MSC storage needs a contiguous DMA object.
-    // Keep the standard TinyUSB allocation; the project MSC FIFO is configured to 4096B.
+    // Preserve the standard S31 baseline (8192B FIFO); tune only after measurement.
     ret = tinyusb_msc_new_storage_sdmmc(&storage_cfg, &g_storage);
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "创建SDMMC MSC存储失败：%s", esp_err_to_name(ret));
-        raw_sd_cleanup();
-        return ret;
+        goto fail;
     }
 
     ret = tinyusb_msc_set_storage_callback(storage_event_cb, nullptr);
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "注册MSC存储回调失败：%s", esp_err_to_name(ret));
-        (void)tinyusb_msc_delete_storage(g_storage);
-        g_storage = nullptr;
-        raw_sd_cleanup();
-        return ret;
+        goto fail;
     }
 
-    if (!g_tinyusb_installed || g_tinyusb_profile != TinyUsbProfile::CompositeMscCdc) {
-        // 首次进入时从内建 USB Serial/JTAG 切到 TinyUSB；后续再次进入时从
-        // CDC-only 重新枚举回 MSC+CDC，让同一个 TF 文件管理流程可以反复使用。
-        ret = reinstall_tinyusb_profile(TinyUsbProfile::CompositeMscCdc);
-        if (ret != ESP_OK) {
-            ESP_LOGE(TAG, "TinyUSB MSC+CDC建立失败：%s", esp_err_to_name(ret));
-            (void)tinyusb_msc_delete_storage(g_storage);
-            g_storage = nullptr;
-            raw_sd_cleanup();
+    // On the legacy board the OTG port may already be physically connected.
+    // The driver exposes MSC upon install; establish the active state first
+    // so enumeration and an early owner=APP event are not lost.
+    g_service_start_tick = xTaskGetTickCount();
+    g_active = true;
+    ret = install_tinyusb_msc();
+    if (ret != ESP_OK) {
+        g_active = false;
+        g_auto_return_requested = false;
+        goto fail;
+    }
+    ESP_LOGI(TAG, "FakePod USB服务已启动：TF=HS MSC-only；Type-C数据方向，等待Host协商");
+    return ESP_OK;
+
+fail:
+    // Startup failed. Never free a retained MSC storage
+    // object or allow the app to remount TF when delete_storage fails.
+    {
+        const esp_err_t cleanup_ret = delete_storage_after_host_release();
+        if (cleanup_ret != ESP_OK) {
+            ESP_LOGE(TAG, "USB启动回滚未能释放MSC storage；保留TF独占，请重启");
             return ret;
         }
-    }
-
-    // reinstall_tinyusb_profile() 已保证 CDC console 在线；保留一次幂等检查，
-    // 兼容未来从已安装 composite profile 直接建立新的 MSC storage。
-    ret = ensure_tinyusb_cdc_console();
-    if (ret != ESP_OK) {
-        ESP_LOGE(TAG, "TinyUSB CDC控制台建立失败：%s", esp_err_to_name(ret));
-        (void)tinyusb_msc_delete_storage(g_storage);
-        g_storage = nullptr;
         raw_sd_cleanup();
-        return ret;
+        (void)shutdown_tinyusb_msc();
     }
-
-    g_active = true;
-    ESP_LOGI(TAG, "FakePod USB服务已启动：TF=MSC，日志串口=TinyUSB CDC；应用侧不会挂载/访问TF卡");
-    return ESP_OK;
+    return ret;
 }
 
 esp_err_t usb_storage_service_stop()
 {
-    if (!g_active && g_storage == nullptr && g_card == nullptr && !g_host_initialized) {
-        // CDC-only profile 可以跨 MSC 会话常驻；它不属于“MSC仍需停止”的条件。
-        return ESP_OK;
-    }
+    if (!g_active && !usb_storage_service_has_raw_owner()) return ESP_OK;
 
     esp_err_t ret = delete_storage_after_host_release();
     if (ret != ESP_OK) return ret;
@@ -402,13 +338,13 @@ esp_err_t usb_storage_service_stop()
     g_active = false;
     g_auto_return_requested = false;
 
-    // V3.5：仍留在 TinyUSB/USB-OTG，但从 MSC+CDC 重新枚举成 CDC-only。
-    // 这不会回切 USB Serial/JTAG；只会让 COM 短暂断开后重新出现，同时灰色盘符消失。
-    const esp_err_t usb_ret = reinstall_tinyusb_profile(TinyUsbProfile::CdcOnly);
+    // The LUN has been safely removed. Tear down OTG; no resident TinyUSB
+    // profile. Native USB Serial/JTAG is available in the other orientation.
+    const esp_err_t usb_ret = shutdown_tinyusb_msc();
     if (usb_ret != ESP_OK) {
-        // TF owner 已经安全释放，不能把失败伪装成“MSC仍活动”。允许上层继续恢复 /sdcard；
-        // 串口若未重新枚举，下一次整机重启仍可恢复正常 USB Serial/JTAG。
-        ESP_LOGE(TAG, "CDC-only重枚举失败：%s；TF仍可归还FakePod，串口需重启恢复",
+        // TF ownership is already released. Do not block VFS recovery just
+        // because the OTG driver failed to stop.
+        ESP_LOGE(TAG, "OTG停止失败：%s；TF仍可归还FakePod，USB异常时请重启",
             esp_err_to_name(usb_ret));
     }
 
@@ -417,13 +353,24 @@ esp_err_t usb_storage_service_stop()
     g_host_ejected = false;
     g_service_start_tick = 0;
     g_host_release_tick = 0;
-    ESP_LOGI(TAG, "USB MSC服务已停止：raw SDMMC已释放，USB目标=CDC-only，等待普通VFS重新挂载");
+    ESP_LOGI(TAG, "USB MSC服务已停止：raw SDMMC已释放，last_link=%lu Mbps，等待普通VFS重新挂载",
+        static_cast<unsigned long>(usb_storage_service_last_speed_mbps()));
     return ESP_OK;
 }
 
 bool usb_storage_service_is_active()
 {
     return g_active;
+}
+
+uint32_t usb_storage_service_last_speed_mbps()
+{
+    return g_last_link_speed_mbps.load(std::memory_order_relaxed);
+}
+
+uint32_t usb_storage_service_connected_speed_mbps()
+{
+    return g_active && g_host_attached ? usb_storage_service_last_speed_mbps() : 0U;
 }
 
 bool usb_storage_service_auto_return_requested()
@@ -452,14 +399,14 @@ bool usb_storage_service_host_safe_to_return()
 
 bool usb_storage_service_begin_runtime_transition()
 {
-    if (g_active || g_runtime_transitioning) return false;
+    if (g_active || g_runtime_transitioning || usb_storage_service_has_raw_owner()) return false;
     g_runtime_transitioning = true;
     return true;
 }
 
 void usb_storage_service_cancel_runtime_transition()
 {
-    if (!g_active) g_runtime_transitioning = false;
+    if (!g_active && !usb_storage_service_has_raw_owner()) g_runtime_transitioning = false;
 }
 
 void usb_storage_service_finish_runtime_transition()
@@ -499,5 +446,5 @@ void usb_storage_service_finish_runtime_return(bool app_storage_ready)
 
 bool usb_storage_service_blocks_normal_runtime()
 {
-    return g_runtime_transitioning || g_active;
+    return g_runtime_transitioning || g_active || usb_storage_service_has_raw_owner();
 }

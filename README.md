@@ -4,7 +4,9 @@
 
 以 460×460 AMOLED 圆角屏为核心，全部操作围绕触摸、两个实体键、体感手势完成。
 
-固件版本单一入口见 [src/system/app_build_info.h](src/system/app_build_info.h)，当前为 **R149.3**。
+固件版本单一入口见 [src/system/app_build_info.h](src/system/app_build_info.h)，当前为 **R149.5-A2DP**。
+
+**R149.5-A2DP USB：** 保留原 A2DP AAC/SBC、BLE 和手机封面/歌词等功能；采用 S31 原生 HS MSC-only，与 DUAL.4 共用 TF 安全交接、8 KiB FIFO、40MHz/4-bit SDMMC 和实际协商速率诊断。旧单 DAC 板保持 Type-C 正反插，不使用 GPIO1。安全弹出后停止 OTG，不保留 CDC COM；需要串口/下载时反插至原生 USB Serial/JTAG。新构建配置为 `sdkconfig.fakepod_s31_bt_native_hs_msc`，继续使用 `sdkconfig.bluetooth.defaults`。
 
 ---
 
@@ -44,7 +46,7 @@
 | 图片浏览 | 扫描 SD 卡内 JPG / PNG，翻页浏览 |
 | 系统 | 锁屏 / AOD 息屏 / 全黑熄屏、亮度、自动熄屏、输出模式（普通耳机 / 高阻耳机 / 线路输出）、辅助键模式 |
 | 交互 | 触摸手势、电源键（AXP2101 PWRKEY）、辅助键 K1、体感翻转与双击、BLE 遥控 / BLE 手柄 |
-| 连接 | USB TinyUSB MSC + CDC；BLE 手机 GATT 遥控 + Classic A2DP Source 可同时运行（HID 手柄 Host 当前仍关闭） |
+| 连接 | S31 原生 HS MSC-only；BLE 手机 GATT 遥控 + Classic A2DP Source 可同时运行（HID 手柄 Host 当前仍关闭） |
 | 电源 | AXP2101 电池电压/电量采集、上下电时序、机身姿态检测、关机前保存现场 |
 
 完整操作说明见 [FakePod 使用操作说明](FakePod_使用操作说明.md)，视频手势见 [视频播放操作说明](视频播放操作说明.md)。
@@ -65,7 +67,7 @@
 | 电源管理 | AXP2101，I²C0（`0x34`）；电源键直连 PWRKEY，电池采集内置 |
 | RTC | PCF85063，I²C0（`0x51`） |
 | 存储 | TF 卡，SDMMC 4-bit |
-| USB | TinyUSB MSC（TF 卡）+ CDC（日志） |
+| USB | S31 原生 HS MSC-only（TF 卡）；串口/下载通过 Type-C 反插至 USB Serial/JTAG |
 | 麦克风 | PDM，I²S0 |
 
 ## 引脚速查
@@ -616,7 +618,7 @@ pio device monitor
 - `platform = symlink://./platform/espressif32_s31`：本地补丁平台，在 `platform.py`、`builder/main.py`、`builder/frameworks/espidf.py` 中补充 `esp32s31` 与 RISC-V 工具链分支。
 - **必须使用 `symlink://`**。`file://` 会被 PlatformIO 按内容哈希缓存旧副本，导致补丁不生效。
 - `board_build.esp-idf.sdkconfig_path = sdkconfig.fakepod_s31`（由 `sdkconfig.defaults;sdkconfig.ble.defaults` 生成）。
-- `sdkconfig.defaults` 关键项：320MHz、DIO/80MHz/16MB、16MB Octal PSRAM（200MHz）、TinyUSB MSC+CDC；蓝牙配置放在 **已入库** 的 `sdkconfig.bluetooth.defaults`：Bluedroid、BLE GATT Server、Classic A2DP Source/SBC。
+- `sdkconfig.defaults` 关键项：320MHz、DIO/80MHz/16MB、16MB Octal PSRAM（200MHz）、S31 原生 HS MSC-only；蓝牙配置放在 **已入库** 的 `sdkconfig.bluetooth.defaults`：Bluedroid、BLE GATT Server、Classic A2DP Source/SBC。
 - LVGL 使用内置 TLSF，128KB pool 强制落在 PSRAM（见 [src/CMakeLists.txt](src/CMakeLists.txt)）。
 - `esp_lcd_panel_rgb.c` 单独使用 `-O0`，规避 GCC 在 IRA 阶段的问题；本项目实际走 QSPI CO5300，不使用 RGB 数据路径。
 - GCC 15 对带默认成员初始值的结构体 `memset` 产生新告警，已用 `-Wno-error=class-memaccess` 降级。
