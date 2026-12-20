@@ -1,5 +1,6 @@
 #pragma once
 
+#include <stdint.h>
 #include "esp_err.h"
 
 // TF 卡 USB MSC 服务：既支持一次性重启维护模式，也支持正常系统运行时安全热接管/热归还。
@@ -9,6 +10,11 @@ esp_err_t usb_storage_service_stop();
 
 // 服务是否仍处于 MSC 生命周期；成功 stop 后变为 false。
 bool usb_storage_service_is_active();
+
+// Actual MSC host link: 480=HS, 12=FS, 0=not connected or unknown.
+uint32_t usb_storage_service_connected_speed_mbps();
+// Last MSC enumeration, not overwritten by CDC-only re-enumeration.
+uint32_t usb_storage_service_last_speed_mbps();
 
 // V3.5：实机确认 Windows 安全弹出会把 MSC storage 切回 APP owner；
 // owner=APP 稳定 250ms 后返回 true。首次 USB 枚举的 DETACHED 不再作为安全归还判据。

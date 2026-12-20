@@ -4,7 +4,7 @@
 
 以 460×460 AMOLED 圆角屏为核心，全部操作围绕触摸、两个实体键、体感手势完成。
 
-固件版本单一入口见 [src/system/app_build_info.h](src/system/app_build_info.h)，当前为 **R149.3**。
+固件版本单一入口见 [src/system/app_build_info.h](src/system/app_build_info.h)，当前为 **R149.4**。
 
 ---
 
@@ -47,6 +47,8 @@
 | 连接 | USB TinyUSB MSC + CDC：电脑直接管理 TF 卡；BLE 双角色（手机 GATT 外设 / 手柄 HID 主机，运行期互斥） |
 | 电源 | AXP2101 电池电压/电量采集、上下电时序、机身姿态检测、关机前保存现场 |
 
+**R149.4 单 DAC USB 兼容修复：** 保持旧板 Type-C 正反插，无 GPIO1 选择器或双 DAC 改动。原厂 S31 HS MSC+CDC 描述符用于文件管理，退出时同时提供 FS 64B / HS 512B 的 CDC-only Bulk 描述符，接口 0/1 和 COM 端点编号不变。运行期 U 盘界面显示实际协商速率，归还日志保留 last_link；FIFO 仍为 8 KiB，SDMMC 仍为 40MHz/4-bit。
+
 完整操作说明见 [FakePod 使用操作说明](FakePod_使用操作说明.md)，视频手势见 [视频播放操作说明](视频播放操作说明.md)。
 
 ---
@@ -65,7 +67,7 @@
 | 电源管理 | AXP2101，I²C0（`0x34`）；电源键直连 PWRKEY，电池采集内置 |
 | RTC | PCF85063，I²C0（`0x51`） |
 | 存储 | TF 卡，SDMMC 4-bit |
-| USB | TinyUSB MSC（TF 卡）+ CDC（日志） |
+| USB | S31 原生 HS MSC+CDC（TF 卡/日志），安全弹出后 HS/FS CDC-only；串口/数据仍由 Type-C 正反插选择 |
 | 麦克风 | PDM，I²S0 |
 
 ## 引脚速查

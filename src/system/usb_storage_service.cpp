@@ -2,6 +2,7 @@
 
 #include <stdint.h>
 #include <stdlib.h>
+#include <atomic>
 
 #include "driver/sdmmc_host.h"
 #include "esp_log.h"
@@ -16,6 +17,10 @@
 #include "tusb.h"
 
 #include "board_pins.h"
+
+#if !TUD_OPT_HIGH_SPEED
+#error "FakePod S31 USB requires the native High-Speed OTG configuration"
+#endif
 
 namespace {
 
@@ -39,6 +44,10 @@ static bool g_active = false;
 static volatile bool g_runtime_transitioning = false;
 static volatile bool g_host_seen = false;
 static volatile bool g_host_attached = false;
+// Only composite MSC enumeration belongs to this TF handoff. The CDC-only
+// re-enumeration after eject must not overwrite its recorded link speed.
+static std::atomic<bool> g_msc_events_enabled{false};
+static std::atomic<uint32_t> g_last_msc_speed_mbps{0U};
 static volatile bool g_host_ejected = false;
 static volatile bool g_auto_return_requested = false;
 static TickType_t g_service_start_tick = 0;
@@ -72,9 +81,31 @@ static const uint8_t k_cdc_only_fs_descriptor[] = {
         64),
 };
 
-static_assert(
-    sizeof(k_cdc_only_fs_descriptor) == kCdcOnlyConfigLen,
-    "CDC-only USB descriptor length mismatch");
+// S31 enumerates at USB 2.0 High-Speed when the host/cable supports it.
+// Leaving high_speed_config null here would keep the default MSC+CDC
+// configuration at HS, even after the LUN is deleted.
+static const uint8_t k_cdc_only_hs_descriptor[] = {
+    TUD_CONFIG_DESCRIPTOR(
+        1,
+        kCdcInterfaceCount,
+        0,
+        kCdcOnlyConfigLen,
+        0,
+        100),
+    TUD_CDC_DESCRIPTOR(
+        kCdcControlInterface,
+        4,
+        0x81,
+        8,
+        0x02,
+        0x82,
+        512),
+};
+
+static_assert(sizeof(k_cdc_only_fs_descriptor) == kCdcOnlyConfigLen,
+    "FS CDC-only USB descriptor length mismatch");
+static_assert(sizeof(k_cdc_only_hs_descriptor) == kCdcOnlyConfigLen,
+    "HS CDC-only USB descriptor length mismatch");
 
 static void raw_sd_cleanup()
 {
@@ -142,17 +173,27 @@ static esp_err_t raw_sd_init()
     return ESP_OK;
 }
 
+static void record_msc_attach()
+{
+    const auto speed = tud_speed_get();
+    const uint32_t mbps = speed == TUSB_SPEED_HIGH ? 480U :
+        speed == TUSB_SPEED_FULL ? 12U : 0U;
+    g_last_msc_speed_mbps.store(mbps, std::memory_order_relaxed);
+    g_host_seen = true;
+    g_host_attached = true;
+    g_host_ejected = false;
+    g_host_release_tick = 0;
+    ESP_LOGI(TAG, "USB MSC Host已连接并完成配置：link=%lu Mbps",
+        static_cast<unsigned long>(mbps));
+}
+
 static void tinyusb_device_event_cb(tinyusb_event_t *event, void *)
 {
-    if (event == nullptr) return;
+    if (event == nullptr || !g_msc_events_enabled.load(std::memory_order_relaxed)) return;
 
     switch (event->id) {
         case TINYUSB_EVENT_ATTACHED:
-            g_host_seen = true;
-            g_host_attached = true;
-            g_host_ejected = false;
-            g_host_release_tick = 0;
-            ESP_LOGI(TAG, "USB Host已连接并完成配置");
+            record_msc_attach();
             break;
         case TINYUSB_EVENT_DETACHED:
             g_host_seen = true;
@@ -236,6 +277,8 @@ static esp_err_t reinstall_tinyusb_profile(TinyUsbProfile target_profile)
 {
     if (target_profile == TinyUsbProfile::None) return ESP_ERR_INVALID_ARG;
 
+    // The old CDC-only detach/attach events are not MSC host evidence.
+    g_msc_events_enabled.store(false, std::memory_order_relaxed);
     if (g_tinyusb_installed) {
         // console_deinit 必须先于 CDC/Device Stack；否则 stdout/stderr 仍指向即将销毁的 VFS。
         if (g_console_redirected) {
@@ -268,13 +311,27 @@ static esp_err_t reinstall_tinyusb_profile(TinyUsbProfile target_profile)
         vTaskDelay(pdMS_TO_TICKS(120));
     }
 
-    tinyusb_config_t tusb_cfg = TINYUSB_DEFAULT_CONFIG(tinyusb_device_event_cb);
+    // Native S31 HS OTG, with FS fallback. Keep the original composite device
+    // identity and CDC interfaces/endpoints so the old board can retain its COM.
+    tinyusb_config_t tusb_cfg = TINYUSB_CONFIG_HIGH_SPEED(tinyusb_device_event_cb, nullptr);
     if (target_profile == TinyUsbProfile::CdcOnly) {
         tusb_cfg.descriptor.full_speed_config = k_cdc_only_fs_descriptor;
+        tusb_cfg.descriptor.high_speed_config = k_cdc_only_hs_descriptor;
+    } else {
+        // Reset after the previous profile is disconnected, before the host
+        // can enumerate the new MSC+CDC configuration.
+        g_host_seen = false;
+        g_host_attached = false;
+        g_host_ejected = false;
+        g_auto_return_requested = false;
+        g_host_release_tick = 0;
+        g_service_start_tick = xTaskGetTickCount();
+        g_msc_events_enabled.store(true, std::memory_order_relaxed);
     }
 
     esp_err_t ret = tinyusb_driver_install(&tusb_cfg);
     if (ret != ESP_OK) {
+        g_msc_events_enabled.store(false, std::memory_order_relaxed);
         ESP_LOGE(TAG, "TinyUSB %s安装失败：%s",
             target_profile == TinyUsbProfile::CdcOnly ? "CDC-only" : "MSC+CDC",
             esp_err_to_name(ret));
@@ -285,6 +342,7 @@ static esp_err_t reinstall_tinyusb_profile(TinyUsbProfile target_profile)
 
     ret = ensure_tinyusb_cdc_console();
     if (ret != ESP_OK) {
+        g_msc_events_enabled.store(false, std::memory_order_relaxed);
         ESP_LOGE(TAG, "TinyUSB %s控制台建立失败：%s",
             target_profile == TinyUsbProfile::CdcOnly ? "CDC-only" : "MSC+CDC",
             esp_err_to_name(ret));
@@ -292,7 +350,7 @@ static esp_err_t reinstall_tinyusb_profile(TinyUsbProfile target_profile)
     }
 
     ESP_LOGI(TAG, "USB已重枚举为%s",
-        target_profile == TinyUsbProfile::CdcOnly ? "CDC-only（无磁盘接口）" : "MSC+CDC");
+        target_profile == TinyUsbProfile::CdcOnly ? "CDC-only（HS/FS均无磁盘接口）" : "S31 HS MSC+CDC");
     return ESP_OK;
 }
 
@@ -329,6 +387,8 @@ esp_err_t usb_storage_service_start()
     g_auto_return_requested = false;
     g_service_start_tick = xTaskGetTickCount();
     g_host_release_tick = 0;
+    g_msc_events_enabled.store(false, std::memory_order_relaxed);
+    g_last_msc_speed_mbps.store(0U, std::memory_order_relaxed);
 
     esp_err_t ret = raw_sd_init();
     if (ret != ESP_OK) return ret;
@@ -341,7 +401,7 @@ esp_err_t usb_storage_service_start()
     storage_cfg.medium.card = g_card;
 
     // MSC storage needs a contiguous DMA object.
-    // Keep the standard TinyUSB allocation; the project MSC FIFO is configured to 4096B.
+    // Preserve the configured 8192B MSC FIFO baseline; no SDMMC tuning here.
     ret = tinyusb_msc_new_storage_sdmmc(&storage_cfg, &g_storage);
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "创建SDMMC MSC存储失败：%s", esp_err_to_name(ret));
@@ -375,6 +435,7 @@ esp_err_t usb_storage_service_start()
     // 兼容未来从已安装 composite profile 直接建立新的 MSC storage。
     ret = ensure_tinyusb_cdc_console();
     if (ret != ESP_OK) {
+        g_msc_events_enabled.store(false, std::memory_order_relaxed);
         ESP_LOGE(TAG, "TinyUSB CDC控制台建立失败：%s", esp_err_to_name(ret));
         (void)tinyusb_msc_delete_storage(g_storage);
         g_storage = nullptr;
@@ -382,6 +443,10 @@ esp_err_t usb_storage_service_start()
         return ret;
     }
 
+    g_msc_events_enabled.store(true, std::memory_order_relaxed);
+    // Cover reuse of an already installed composite profile as well as an
+    // enumeration that completed while the driver was starting.
+    if (tud_mounted() && !g_host_attached) record_msc_attach();
     g_active = true;
     ESP_LOGI(TAG, "FakePod USB服务已启动：TF=MSC，日志串口=TinyUSB CDC；应用侧不会挂载/访问TF卡");
     return ESP_OK;
@@ -401,6 +466,7 @@ esp_err_t usb_storage_service_stop()
     raw_sd_cleanup();
     g_active = false;
     g_auto_return_requested = false;
+    g_msc_events_enabled.store(false, std::memory_order_relaxed);
 
     // V3.5：仍留在 TinyUSB/USB-OTG，但从 MSC+CDC 重新枚举成 CDC-only。
     // 这不会回切 USB Serial/JTAG；只会让 COM 短暂断开后重新出现，同时灰色盘符消失。
@@ -417,13 +483,24 @@ esp_err_t usb_storage_service_stop()
     g_host_ejected = false;
     g_service_start_tick = 0;
     g_host_release_tick = 0;
-    ESP_LOGI(TAG, "USB MSC服务已停止：raw SDMMC已释放，USB目标=CDC-only，等待普通VFS重新挂载");
+    ESP_LOGI(TAG, "USB MSC服务已停止：raw SDMMC已释放，USB目标=CDC-only，last_link=%lu Mbps，等待普通VFS重新挂载",
+        static_cast<unsigned long>(usb_storage_service_last_speed_mbps()));
     return ESP_OK;
 }
 
 bool usb_storage_service_is_active()
 {
     return g_active;
+}
+
+uint32_t usb_storage_service_last_speed_mbps()
+{
+    return g_last_msc_speed_mbps.load(std::memory_order_relaxed);
+}
+
+uint32_t usb_storage_service_connected_speed_mbps()
+{
+    return g_active && g_host_attached ? usb_storage_service_last_speed_mbps() : 0U;
 }
 
 bool usb_storage_service_auto_return_requested()
