@@ -5,6 +5,7 @@
 
 #include "boot_state.h"
 #include "system_loop.h"
+#include "usb_storage_service.h"
 
 namespace
 {
@@ -70,6 +71,13 @@ extern "C" void app_main(void)
         while (true) {
             vTaskDelay(pdMS_TO_TICKS(1000));
         }
+    }
+
+    // New board defaults to USB OTG data after a successful normal boot.
+    // If its CDC setup fails, retain the hardware download route for recovery.
+    const esp_err_t usb_ret = usb_storage_service_init_data_mode();
+    if (usb_ret != ESP_OK) {
+        ESP_LOGW(TAG, "USB数据模式初始化失败：%s；保留下载通道", esp_err_to_name(usb_ret));
     }
 
     // NORMAL / DEGRADED 的运行期从 IDF main task 迁到显式 6KB Core0/P1 任务。

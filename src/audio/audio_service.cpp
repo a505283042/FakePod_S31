@@ -109,7 +109,7 @@ static constexpr TickType_t AUDIO_SYNC_WAIT_TIMEOUT = pdMS_TO_TICKS(1500);
 static constexpr TickType_t AUDIO_NSF_SYNC_WAIT_TIMEOUT = pdMS_TO_TICKS(3000);
 static constexpr TickType_t AUDIO_START_WAIT_TIMEOUT = pdMS_TO_TICKS(1500);
 
-// 默认模拟输出保持实机验证的普通耳机安全档 0.5Vrms；Settings 可由 AudioTask 安全切换高阻/线路档。
+// 双DAC低增益默认0.5Vrms/leg；高增益1Vrms/leg，HV_EN始终关闭。
 // P1.5.3.2R.13 重新分配逻辑音量曲线后，默认逻辑音量改为 50%（约 -18dB），
 // 保持接近旧版 80%=-20dB 的启动实际响度；运行期音量仍只能由 AudioTask 写 DAC。
 // 旧的 SRAM.2 栈审计只覆盖加入 Opus 之前的 codec；Opus 实机栈占用需重新观测。
@@ -1446,8 +1446,7 @@ static_assert(audio_volume_percent_to_half_db_steps(0U) == 200U, "0% 应对应 -
 static bool audio_output_mode_valid(AudioOutputMode mode)
 {
     return mode == AudioOutputMode::NormalHeadphones ||
-        mode == AudioOutputMode::HighImpedanceHeadphones ||
-        mode == AudioOutputMode::LineOut;
+        mode == AudioOutputMode::HighImpedanceHeadphones;
 }
 
 static Cs43131OutputProfile audio_output_mode_to_cs43131(AudioOutputMode mode)
@@ -1455,8 +1454,7 @@ static Cs43131OutputProfile audio_output_mode_to_cs43131(AudioOutputMode mode)
     switch (mode) {
         case AudioOutputMode::HighImpedanceHeadphones:
             return Cs43131OutputProfile::HighImpedance;
-        case AudioOutputMode::LineOut:
-            return Cs43131OutputProfile::LineOut;
+        case AudioOutputMode::LineOut: // legacy API value rejected by validation
         case AudioOutputMode::NormalHeadphones:
         default:
             return Cs43131OutputProfile::NormalHeadphones;
@@ -6398,7 +6396,7 @@ static void audio_task_handle_set_volume(AudioRequest *request)
     if (ret != ESP_OK) {
         g_task_volume_percent = previous;
         if (g_pipeline_headphone_enabled) {
-            // 左右声道寄存器是分两次 I2C 写入；失败时尽力恢复旧值，避免只更新单声道。
+            // 驱动在双DAC不一致时锁定并硬件复位；失败时不可恢复的情况保持静音。
             (void)audio_task_apply_user_volume();
         }
         audio_task_set_state(g_task_state, ret);

@@ -1,10 +1,10 @@
 # FakePod Custom（ESP32-S31 移植版）
 
-本工程由 [FakePod_Custom](https://github.com/a505283042/FakePod_Custom)（ESP32-S3 版本）复制并移植到 **FAKE POD NANO PRO（ESP32-S31）V1 量产版**。业务层（音乐 / 视频 / 电子书 / NSF / 图片 / BLE / Wi-Fi / NAS）沿用原工程，板级、驱动与电源管理按 [硬件说明](hw_pod_nano_s31_v1_开发者硬件说明.md) 重写。
+本工程由 [FakePod_Custom](https://github.com/a505283042/FakePod_Custom)（ESP32-S3 版本）复制并移植到 **FAKE POD NANO PRO（ESP32-S31）双 CS43131 平衡输出版（独立硬件分支）**。业务层（音乐 / 视频 / 电子书 / NSF / 图片 / BLE / Wi-Fi / NAS）沿用原工程，板级、驱动与电源管理基于原 [V1 硬件说明](hw_pod_nano_s31_v1_开发者硬件说明.md)，本分支差异及首板验证见 [双 DAC 调试说明](DUAL_CS43131_BRINGUP.md)。
 
-以 460×460 AMOLED 圆角屏为核心，全部操作围绕触摸、两个实体键、体感手势完成。
+以 460×460 AMOLED 圆角屏为核心，全部操作围绕触摸、三个实体键、体感手势完成。
 
-固件版本单一入口见 [src/system/app_build_info.h](src/system/app_build_info.h)，当前为 **R149.3**。
+固件版本单一入口见 [src/system/app_build_info.h](src/system/app_build_info.h)，当前为 **R149.3-DUAL.2**。
 
 ---
 
@@ -42,8 +42,8 @@
 | 电子书 | `/txt` UTF-8 TXT，分页、书签、全屏阅读、阅读位置记忆、页索引缓存 |
 | 电子音流 | `/synth` NSF 播放，内置合成器与专用数字补偿 |
 | 图片浏览 | 扫描 SD 卡内 JPG / PNG，翻页浏览 |
-| 系统 | 锁屏 / AOD 息屏 / 全黑熄屏、亮度、自动熄屏、输出模式（普通耳机 / 高阻耳机 / 线路输出）、辅助键模式 |
-| 交互 | 触摸手势、电源键（AXP2101 PWRKEY）、辅助键 K1、体感翻转与双击、BLE 遥控 / BLE 手柄 |
+| 系统 | 锁屏 / AOD 息屏 / 全黑熄屏、亮度、自动熄屏、耳机增益（低 / 高）、辅助键模式、睡眠定时 |
+| 交互 | 触摸手势、电源键（AXP2101 PWRKEY）、辅助键 K1 / K3、体感翻转与双击、BLE 遥控 |
 | 连接 | USB TinyUSB MSC + CDC；BLE 手机 GATT 遥控 + Classic A2DP Source 可同时运行（HID 手柄 Host 当前仍关闭） |
 | 电源 | AXP2101 电池电压/电量采集、上下电时序、机身姿态检测、关机前保存现场 |
 
@@ -61,11 +61,11 @@
 | 屏幕 | CO5300 AMOLED，460×460，QSPI，80 MHz，TE 同步，X 偏移 10 |
 | 触摸 | CST820 电容触摸，I²C0，地址 `0x15` |
 | 姿态 | QMI8658 六轴 IMU，I²C0，地址 `0x6B`（无 INT 引脚，寄存器轮询） |
-| 音频 | CS43131 DAC，I²C1 控制（`0x30`），I²S1 数据，板载 24.576 MHz 晶振 |
+| 音频 | 双 CS43131 DAC，I²C1（L=`0x30`、R=`0x31`），共享 I²S1，外部 24.576 MHz 有源 MCLK，4.4mm 平衡 |
 | 电源管理 | AXP2101，I²C0（`0x34`）；电源键直连 PWRKEY，电池采集内置 |
 | RTC | PCF85063，I²C0（`0x51`） |
 | 存储 | TF 卡，SDMMC 4-bit |
-| USB | TinyUSB MSC（TF 卡）+ CDC（日志） |
+| USB | GPIO1 选择下载/数据，默认数据模式；TinyUSB MSC（TF 卡）+ CDC（日志） |
 | 麦克风 | PDM，I²S0 |
 
 ## 引脚速查
@@ -84,7 +84,8 @@
 | PDM DATA / CLK | 2 / 6 |
 | SDMMC CLK / CMD | 24 / 25 |
 | SDMMC D0–D3 | 20 / 21 / 22 / 23 |
-| 辅助键 K1 | 61（低电平按下） |
+| 辅助键 K1 / K3 | 61 / 60（低电平按下） |
+| USB SEL | 1（低=下载，高=数据） |
 
 完整定义见 [src/board/board_pins.h](src/board/board_pins.h)。
 
@@ -147,7 +148,7 @@
   手机蓝牙设置搜索 **FakePod Audio** 并配对，即可向 FakePod 传音乐。
 - **接收音频路径**：ESP-IDF 6.1 内部 SBC 解码回调 →
   8192 帧（32KiB）PSRAM S16 stereo 环形队列 → **唯一 AudioTask**
-  转 S16 为左对齐 PCM32 → I2S 32-bit slot → CS43131 → 有线耳机/线路输出。
+  转 S16 为左对齐 PCM32 → I2S 32-bit slot → 双 CS43131 → 4.4mm 平衡耳机输出。
   蓝牙回调不得直接写 I2S、访问 GUI 或 TF 卡。CS43131 音量/静音沿用
   AudioTask 的现有安全流程。接收端启动时预缓冲约 40ms，并使用
   I2S 8→6→4 个 DMA 描述符低内存回退，不能调整原有的 Hi-Fi 模式。

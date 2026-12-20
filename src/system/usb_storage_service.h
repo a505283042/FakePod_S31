@@ -2,6 +2,12 @@
 
 #include "esp_err.h"
 
+// Dual-CS43131 board: GPIO1 selects USB Serial/JTAG (low) or OTG data (high).
+// Only the normal boot or Settings UI changes this route; MSC owns TF independently.
+esp_err_t usb_storage_service_init_data_mode();
+esp_err_t usb_storage_service_set_download_mode(bool download);
+bool usb_storage_service_is_download_mode();
+
 // TF 卡 USB MSC 服务：既支持一次性重启维护模式，也支持正常系统运行时安全热接管/热归还。
 // 两条路径都必须保证应用侧 VFS 与 TinyUSB raw block device 不并存。
 esp_err_t usb_storage_service_start();

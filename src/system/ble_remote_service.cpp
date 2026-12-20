@@ -311,8 +311,7 @@ static AudioOutputMode audio_mode_from_device(DeviceAudioOutputMode mode)
     switch (mode) {
         case DeviceAudioOutputMode::HighImpedanceHeadphones:
             return AudioOutputMode::HighImpedanceHeadphones;
-        case DeviceAudioOutputMode::LineOut:
-            return AudioOutputMode::LineOut;
+        case DeviceAudioOutputMode::LineOut: // reserved legacy value; safe fallback
         case DeviceAudioOutputMode::NormalHeadphones:
         default:
             return AudioOutputMode::NormalHeadphones;
@@ -331,7 +330,8 @@ static bool remote_set_brightness(uint8_t level)
 // 远程设置音频输出模式：先切硬件，成功后持久化；持久化失败回滚硬件，保证三者一致。
 static bool remote_set_audio_output_mode(uint8_t raw)
 {
-    if (raw > static_cast<uint8_t>(DeviceAudioOutputMode::HighImpedanceHeadphones)) return false;
+    if (raw != static_cast<uint8_t>(DeviceAudioOutputMode::NormalHeadphones) &&
+        raw != static_cast<uint8_t>(DeviceAudioOutputMode::HighImpedanceHeadphones)) return false;
     const DeviceAudioOutputMode requested = static_cast<DeviceAudioOutputMode>(raw);
     DeviceSettingsSnapshot before = {};
     (void)device_settings_get_snapshot(&before);
@@ -1099,10 +1099,11 @@ static int execute_control_write(
         if (payload_len != 2U) return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
         if (payload[1] < 5U || payload[1] > 100U) return BLE_ATT_ERR_UNLIKELY;
     } else if (command == 0x1BU) {
-        // 音频输出模式：0=普通耳机 1=线路输出 2=高阻耳机。
-        if (payload_len != 2U || payload[1] >
-            static_cast<uint8_t>(DeviceAudioOutputMode::HighImpedanceHeadphones)) {
-            return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
+        // 双DAC：保留协议值 0=低增益、2=高增益；1=旧线路输出，不支持。
+        if (payload_len != 2U) return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
+        if (payload[1] != static_cast<uint8_t>(DeviceAudioOutputMode::NormalHeadphones) &&
+            payload[1] != static_cast<uint8_t>(DeviceAudioOutputMode::HighImpedanceHeadphones)) {
+            return BLE_ATT_ERR_UNLIKELY;
         }
     } else if (payload_len != 1U ||
         !((command >= 0x01U && command <= 0x05U) ||

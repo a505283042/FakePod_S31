@@ -5,19 +5,18 @@
 #include "esp_err.h"
 
 enum class Cs43131OutputProfile : uint8_t {
-    NormalHeadphones = 0,   // 0.5 Vrms, HV_EN=0
-    HighImpedance = 1,     // 1.41 Vrms, HV_EN=0；覆盖完整耳机负载范围
-    LineOut = 2,           // 2.0 Vrms, HV_EN=1；仅用于高阻线路负载
+    NormalHeadphones = 0,   // Low gain: 0.5 Vrms per leg, nominal 1 Vrms differential
+    HighImpedance = 1,     // High gain: 1 Vrms per leg, nominal 2 Vrms differential
 };
 
-// 初始化 CS43131 控制口并验证芯片身份；初始化完成后保持音频模块安全掉电。
+// 初始化并验证两颗 CS43131 控制口；初始化完成后保持音频模块安全掉电。
 esp_err_t cs43131_init();
 
-// 读取/写入 8 位 CS43131 寄存器，寄存器地址为 24 位 MAP 地址。
+// 读/写双DAC共用寄存器；读取要求双芯片值一致，sticky状态另行处理。
 esp_err_t cs43131_read_reg(uint32_t address, uint8_t *value);
 esp_err_t cs43131_write_reg(uint32_t address, uint8_t value);
 
-// 正式 PCM 播放接口：配置板载 24.576MHz XTAL 与 ASP。
+// 正式 PCM 播放接口：配置外部 24.576MHz MCLK 与 ASP。
 // 当前 Rate Profile 覆盖 44.1~192kHz；I2S 使用 32bit slot，CS43131 为 Slave。
 esp_err_t cs43131_prepare_pcm_playback_32bit(uint32_t sample_rate_hz);
 
@@ -46,10 +45,10 @@ esp_err_t cs43131_set_pcm_volume_attenuation(uint8_t half_db_steps);
 // PCM 软斜坡静音/解除静音。
 esp_err_t cs43131_set_pcm_mute(bool mute);
 
-// 按 PDN_DONE 序列关闭耳放与 ASP，XTAL 暂时保持运行。
+// 分别等待两颗 DAC PDN_DONE，再关闭 ASP；外部 MCLK 保持供给。
 esp_err_t cs43131_power_down_headphone_playback();
 
-// 关闭 ASP/XTAL 并恢复控制口待机状态。
+// 关闭 ASP 并切回 RCO 待机，内部 XTAL 始终关闭。
 esp_err_t cs43131_finish_pcm_playback();
 
 bool cs43131_is_ready();
