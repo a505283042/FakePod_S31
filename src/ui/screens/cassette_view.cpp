@@ -52,8 +52,7 @@ static constexpr int16_t kTitleHeight = 29;
 static constexpr int16_t kArtistY = 35;
 static constexpr int16_t kArtistHeight = 24;
 static constexpr int16_t kCurrentLyricY = 374;
-static constexpr int16_t kCurrentLyricHeight = 62;
-static constexpr int32_t kMiniLyricTextMaxW = 408;
+static constexpr int16_t kCurrentLyricHeight = 34;
 static constexpr int16_t kNextLyricY = 415;
 static constexpr int16_t kNextLyricHeight = 30;
 
@@ -204,6 +203,8 @@ static lv_obj_t *g_title_label = nullptr;
 static lv_obj_t *g_artist_label = nullptr;
 static lv_obj_t *g_current_lyric_label = nullptr;
 static lv_obj_t *g_next_lyric_label = nullptr;
+static LyricsMarquee g_current_lyric_marquee;
+static LyricsMarquee g_next_lyric_marquee;
 static bool g_active = false;
 static bool g_controls_visible = false;
 
@@ -609,8 +610,8 @@ static void cassette_view_apply_aux_visibility()
 
 static void cassette_view_clear_lyrics()
 {
-    cassette_view_set_text_if_changed(g_current_lyric_label, "");
-    cassette_view_set_text_if_changed(g_next_lyric_label, "");
+    lyrics_marquee_clear(g_current_lyric_marquee);
+    lyrics_marquee_clear(g_next_lyric_marquee);
     g_last_lyrics_revision = 0U;
     g_last_lyrics_line = UINT32_MAX;
 }
@@ -709,9 +710,8 @@ static void cassette_view_update_track_text()
             phone.artist[0] != '\0' ? phone.artist : "蓝牙接收");
         cassette_view_set_text_if_changed(g_artist_label,
             phone.album[0] != '\0' ? phone.album : "手机蓝牙音频");
-        cassette_view_set_text_if_changed(g_current_lyric_label,
-            phone.title[0] != '\0' ? phone.title : "");
-        cassette_view_set_text_if_changed(g_next_lyric_label, "");
+        lyrics_marquee_static(g_current_lyric_marquee, phone.title);
+        lyrics_marquee_clear(g_next_lyric_marquee);
         g_last_lyrics_revision = 0U;
         g_last_lyrics_line = UINT32_MAX;
         return;
@@ -808,39 +808,19 @@ static void cassette_view_update_mini_lyrics()
         return;
     }
 
-    if (window.revision == g_last_lyrics_revision &&
-        window.current_line_index == g_last_lyrics_line) {
-        return;
-    }
-
     g_last_lyrics_revision = window.revision;
     g_last_lyrics_line = window.current_line_index;
-
-    const LyricsWindowLine &current = window.lines[2];
-    const LyricsWindowLine &next = window.lines[3];
-    const bool before_first_line = window.current_line_index == UINT32_MAX;
-
-    // 歌曲开头尚未到第一句时间戳时，磁带页先预显示第一句，避免刚进入视图时首行空白。
-    // 到达第一句时间戳后仍按歌词服务的 current 标记正常同步，不改变全局歌词时序。
-    const char *current_text =
-        current.valid && (current.current || before_first_line) ? current.text : "";
-    char formatted_current[LYRICS_VIEW_TEXT_BYTES + 8U] = {};
-    const bool current_two_lines =
-        lyrics_text_measure_width(current_text) > kMiniLyricTextMaxW;
-    lyrics_text_format_balanced(
-        current_text,
-        kMiniLyricTextMaxW,
-        formatted_current,
-        sizeof(formatted_current));
-
+    const auto &current = window.lines[2];
+    const auto &next = window.lines[3];
+    const uint64_t total = audio_ok && cassette_view_audio_matches_current(audio) &&
+        audio.sample_rate_hz ? audio.total_frames * 1000ULL / audio.sample_rate_hz : 0U;
+    lyrics_marquee_set(g_current_lyric_marquee,current,position_ms,total);
     const bool combined = window.effective_mode == LyricsDisplayMode::All ||
         window.effective_mode == LyricsDisplayMode::OriginalTranslation ||
         window.effective_mode == LyricsDisplayMode::OriginalRomanization;
-    cassette_view_set_text_if_changed(g_current_lyric_label, formatted_current);
-    cassette_view_set_text_if_changed(
-        g_next_lyric_label,
-        !current_two_lines && extras.count ? extras.text[0] :
-        !current_two_lines && next.valid && !combined ? next.text : "");
+    if (extras.count) lyrics_marquee_set(g_next_lyric_marquee,extras.lines[0],position_ms,total);
+    else lyrics_marquee_static(g_next_lyric_marquee, next.valid && !combined ? next.text : "");
+
 }
 
 static void cassette_view_release_pending_cover()
@@ -3768,10 +3748,8 @@ esp_err_t cassette_view_create(lv_obj_t *parent)
         g_root, kCurrentLyricY, kCurrentLyricHeight, lv_color_hex(0xFFFFFF));
     g_next_lyric_label = cassette_view_create_text_label(
         g_root, kNextLyricY, kNextLyricHeight, lv_color_hex(0x737D8B));
-    if (g_current_lyric_label != nullptr) {
-        lv_label_set_long_mode(g_current_lyric_label, LV_LABEL_LONG_WRAP);
-        lv_obj_set_style_text_line_space(g_current_lyric_label, 2, 0);
-    }
+    lyrics_marquee_bind(g_current_lyric_marquee,g_current_lyric_label,0xAEB6C2,0xFFFFFF);
+    lyrics_marquee_bind(g_next_lyric_marquee,g_next_lyric_label,0x5E6670,0xAEB6C2);
     if (g_title_label == nullptr || g_artist_label == nullptr ||
         g_current_lyric_label == nullptr || g_next_lyric_label == nullptr) {
         return ESP_ERR_NO_MEM;

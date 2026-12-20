@@ -72,7 +72,7 @@ struct LyricsWindowSnapshot
 struct LyricsWindowExtras
 {
     uint8_t count = 0;
-    char text[2][LYRICS_VIEW_TEXT_BYTES] = {};
+    LyricsWindowLine lines[2] = {};
 };
 bool lyrics_service_set_display_mode(LyricsDisplayMode mode);
 

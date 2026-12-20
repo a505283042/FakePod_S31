@@ -333,3 +333,151 @@ bool lyrics_text_format_balanced(
     memcpy(out + first_bytes + 1U, second, second_bytes + 1U);
     return true;
 }
+
+
+#include "lyrics_marquee_math.h"
+
+namespace {
+constexpr int32_t kMarqueeInset = 4;
+
+int32_t marquee_prefix(const LyricsMarquee &s, size_t bytes)
+{
+    const size_t len = strlen(s.text);
+    const auto *p = reinterpret_cast<const uint8_t *>(s.text);
+    size_t i = 0;
+    int32_t width = 0;
+    bytes = std::min(bytes, len);
+    while (i < bytes) {
+        uint32_t cp = 0, next = 0;
+        const size_t n = decode_utf8(p+i, &cp);
+        if (!n || i+n > bytes) break;
+        if (i+n < len) decode_utf8(p+i+n, &next);
+        width += s.font ? lv_font_get_glyph_width(s.font, cp, next) : 12;
+        i += n;
+    }
+    return width;
+}
+
+void marquee_draw(lv_event_t *event)
+{
+    auto *s = static_cast<LyricsMarquee *>(lv_event_get_user_data(event));
+    if (!s || !s->obj || !s->font || !s->text[0]) return;
+    lv_layer_t *layer = lv_event_get_layer(event);
+    if (!layer) return;
+    lv_area_t viewport;
+    lv_obj_get_coords(s->obj, &viewport);
+    viewport.x1 += kMarqueeInset;
+    viewport.x2 -= kMarqueeInset;
+    const lv_area_t saved = layer->_clip_area;
+    lv_area_t clip;
+    if (!lv_area_intersect(&clip, &viewport, &saved)) return;
+    const int32_t vw = lv_area_get_width(&viewport);
+    const int32_t x = viewport.x1 + std::max(0, (vw - s->width) / 2) - s->offset;
+    const int32_t y = viewport.y1 + std::max(0, (lv_area_get_height(&viewport) -
+        int32_t(s->font->line_height)) / 2);
+    const lv_area_t area = {x, y, x + std::max(1, s->width) - 1, y + s->font->line_height - 1};
+    if (!lv_area_intersect(&clip, &clip, &area)) return;
+    lv_draw_label_dsc_t dsc;
+    lv_draw_label_dsc_init(&dsc);
+    dsc.text = s->text;
+    dsc.font = s->font;
+    dsc.opa = LV_OPA_COVER;
+    dsc.align = LV_TEXT_ALIGN_LEFT;
+    dsc.flag = LV_TEXT_FLAG_EXPAND;
+    // Split into disjoint clipped draws. Glyphs keep their original kerning
+    // and position even while the active word boundary moves across a glyph.
+    const int32_t boundary = x + s->highlight;
+    if (clip.x1 < boundary) {
+        layer->_clip_area = clip;
+        layer->_clip_area.x2 = std::min(clip.x2, boundary - 1);
+        dsc.color = lv_color_hex(s->accent_rgb);
+        lv_draw_label(layer, &dsc, &area);
+    }
+    if (clip.x2 >= boundary) {
+        layer->_clip_area = clip;
+        layer->_clip_area.x1 = std::max(clip.x1, boundary);
+        dsc.color = lv_color_hex(s->base_rgb);
+        lv_draw_label(layer, &dsc, &area);
+    }
+    layer->_clip_area = saved;
+}
+
+static bool marquee_update_text(LyricsMarquee &s, const char *text)
+{
+    if (!s.obj) return false;
+    const auto *font = lv_obj_get_style_text_font(s.obj, LV_PART_MAIN);
+    const int32_t viewport = std::max(1, lv_obj_get_width(s.obj) - 2*kMarqueeInset);
+    char normalized[sizeof(s.text)] = {};
+    size_t n = std::min(strlen(text), sizeof(normalized)-1);
+    while (n && (static_cast<unsigned char>(text[n]) & 0xc0U) == 0x80U) --n;
+    memcpy(normalized,text,n);
+    // AVRCP titles can contain newline delimiters, unlike parsed LRC rows.
+    for (char *p = normalized; *p; ++p) if (*p == '\n' || *p == '\r' || *p == '\t') *p = ' ';
+    const bool text_changed = strcmp(s.text, normalized) != 0;
+    const bool changed = text_changed || font != s.font || viewport != s.viewport;
+    if (text_changed) memcpy(s.text,normalized,n+1);
+    if (changed) {
+        s.font = font;
+        s.viewport = viewport;
+        s.width = marquee_prefix(s, strlen(s.text));
+        s.completed = s.begin = s.end = UINT16_MAX;
+    }
+    return changed;
+}
+}
+
+void lyrics_marquee_bind(LyricsMarquee &s, lv_obj_t *obj, uint32_t base_rgb, uint32_t accent_rgb)
+{
+    if (!obj || s.obj == obj) return;
+    s = {};
+    s.obj = obj;
+    s.base_rgb = base_rgb;
+    s.accent_rgb = accent_rgb;
+    lv_label_set_text(obj, "");
+    lv_label_set_long_mode(obj, LV_LABEL_LONG_CLIP);
+    lv_obj_add_event_cb(obj, marquee_draw, LV_EVENT_DRAW_MAIN, &s);
+    lv_obj_add_event_cb(obj, [](lv_event_t *e) {
+        static_cast<LyricsMarquee *>(lv_event_get_user_data(e))->obj = nullptr;
+    }, LV_EVENT_DELETE, &s);
+}
+
+void lyrics_marquee_set(LyricsMarquee &s, const LyricsWindowLine &line,
+                        uint64_t position, uint64_t track_end)
+{
+    if (!s.obj) return;
+    const bool changed = marquee_update_text(s, line.valid ? line.text : "");
+    int32_t fill = 0;
+    if (line.current && line.word_timed) {
+        if (s.completed != line.completed_utf8_bytes) {
+            s.completed = line.completed_utf8_bytes;
+            s.completed_px = marquee_prefix(s, s.completed);
+        }
+        if (s.begin != line.active_word_begin || s.end != line.active_word_end) {
+            s.begin = line.active_word_begin;
+            s.end = line.active_word_end;
+            s.begin_px = marquee_prefix(s,s.begin);
+            s.end_px = marquee_prefix(s,s.end);
+        }
+        fill = std::max(s.completed_px, s.begin_px +
+            (s.end_px - s.begin_px) * int32_t(line.active_word_progress_permille) / 1000);
+    }
+    auto frame = lyrics_marquee_frame(s.width,s.viewport,line.valid && line.current,
+        line.current && line.word_timed,fill,position,line.time_ms,line.end_ms,track_end);
+    if (changed || frame.offset != s.offset || frame.highlight != s.highlight) {
+        s.offset = frame.offset;
+        s.highlight = frame.highlight;
+        lv_obj_invalidate(s.obj);
+    }
+}
+
+void lyrics_marquee_static(LyricsMarquee &s, const char *text)
+{
+    if (!s.obj) return;
+    const bool changed = marquee_update_text(s, text ? text : "");
+    if (changed || s.offset || s.highlight != s.width) {
+        s.offset = 0;
+        s.highlight = s.width;
+        lv_obj_invalidate(s.obj);
+    }
+}
+void lyrics_marquee_clear(LyricsMarquee &s) { lyrics_marquee_static(s, ""); }

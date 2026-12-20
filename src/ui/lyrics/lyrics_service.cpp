@@ -1292,6 +1292,7 @@ static void lyrics_project_words(const LyricsDocument &doc, const LyricsLineRow 
         ? std::min<uint64_t>(position_ms, UINT32_MAX) + static_cast<uint64_t>(-origin)
         : position_ms >= static_cast<uint64_t>(origin) ? position_ms - origin : 0;
     dest->word_timed = true;
+    if (origin > 0 && position_ms < static_cast<uint64_t>(origin)) return;
     for (uint32_t i = 0; i < line.word_count; ++i) {
         const auto &word = doc.words[line.word_start + i];
         if (word.start_ms > elapsed || word.begin_byte >= text_bytes) break;
@@ -1381,6 +1382,31 @@ static const char *lyrics_document_text(const LyricsDocument &document, uint32_t
     return document.text_pool + offset;
 }
 
+// The display deadline is the earliest known line/word end or next line.
+static void lyrics_fill_window_line(const LyricsDocument &doc, const LyricsLineRow &row,
+        uint32_t group, bool current, uint64_t position_ms, LyricsWindowLine &dest)
+{
+    dest.valid = true;
+    dest.current = current;
+    dest.time_ms = row.time_ms;
+    if (group+1U < doc.line_count)
+        dest.end_ms = lyrics_group_row(doc,group+1U).time_ms;
+    auto limit_end = [&](uint32_t relative_end) {
+        if (relative_end == LYRICS_UNKNOWN_END) return;
+        const int64_t end = int64_t(row.raw_time_ms) + doc.offset_ms + relative_end;
+        if (end > dest.time_ms && end < UINT32_MAX) {
+            dest.end_ms = std::min(dest.end_ms, static_cast<uint32_t>(end));
+            dest.has_explicit_end = true;
+        }
+    };
+    limit_end(row.duration_ms);
+    if (doc.words && row.word_count && row.word_start <= doc.word_count &&
+        row.word_count <= doc.word_count - row.word_start)
+        limit_end(doc.words[row.word_start + row.word_count - 1U].end_ms);
+    lyrics_copy_utf8(dest.text,sizeof(dest.text),lyrics_document_text(doc,row.text_off));
+    if (current) lyrics_project_words(doc,row,position_ms,&dest);
+}
+
 static void lyrics_build_window(const LyricsDocument &primary, uint64_t position_ms,
         LyricsDisplayMode wanted, uint8_t variant, LyricsWindowSnapshot *out,
         LyricsWindowExtras *extras)
@@ -1411,19 +1437,8 @@ static void lyrics_build_window(const LyricsDocument &primary, uint64_t position
             if (typed) row = typed; // missing single-language line falls back to original
         }
         auto &dest = out->lines[slot];
-        dest.valid = true;
-        dest.current = group == current;
-        dest.time_ms = row->time_ms;
-        if (row->duration_ms != LYRICS_UNKNOWN_END) {
-            const int64_t end_ms = static_cast<int64_t>(row->raw_time_ms) +
-                selected->offset_ms + row->duration_ms;
-            dest.end_ms = static_cast<uint32_t>(std::max<int64_t>(0,std::min<int64_t>(UINT32_MAX,end_ms)));
-            dest.has_explicit_end = true;
-        } else if (group+1U < selected->line_count)
-            dest.end_ms = lyrics_group_row(*selected,group+1U).time_ms;
-        lyrics_copy_utf8(dest.text,sizeof(dest.text),lyrics_document_text(*selected,row->text_off));
+        lyrics_fill_window_line(*selected,*row,group,group == current,position_ms,dest);
         if (!dest.current) continue;
-        lyrics_project_words(*selected,*row,position_ms,&dest);
         out->alternate_count = static_cast<uint8_t>(lyrics_group_variants(*selected,group)-1U);
         if (!extras) continue;
         const bool ts = mode == LyricsDisplayMode::OriginalTranslation || mode == LyricsDisplayMode::All;
@@ -1437,7 +1452,11 @@ static void lyrics_build_window(const LyricsDocument &primary, uint64_t position
             if (!extra || !owner) continue;
             const char *text = lyrics_document_text(*owner,extra->text_off);
             if (!*text || !strcmp(text,dest.text)) continue;
-            lyrics_copy_utf8(extras->text[extras->count++],LYRICS_VIEW_TEXT_BYTES,text);
+            auto &companion_line = extras->lines[extras->count++];
+            const uint32_t own_group = lyrics_group_at(*owner,extra->time_ms);
+            lyrics_fill_window_line(*owner,*extra,own_group,true,position_ms,companion_line);
+            if (dest.end_ms > companion_line.time_ms)
+                companion_line.end_ms = std::min(companion_line.end_ms,dest.end_ms);
         }
     }
 }

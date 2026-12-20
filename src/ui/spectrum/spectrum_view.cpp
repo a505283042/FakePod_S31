@@ -80,11 +80,8 @@ constexpr uint16_t SPECTRUM_BAND_GAIN_Q8[SPECTRUM_BAR_COUNT] = {
 constexpr int16_t SPECTRUM_LYRIC_X = 22;
 constexpr int16_t SPECTRUM_LYRIC_Y = 316;
 constexpr int16_t SPECTRUM_LYRIC_W = 416;
-constexpr int16_t SPECTRUM_LYRIC_H = 62;
-constexpr int16_t SPECTRUM_LYRIC_LINE_SPACE = 2;
-constexpr uint32_t SPECTRUM_LYRIC_POLL_FRAMES = 2U; // 动态timer下约100~166ms检查一次歌词行。
-constexpr int32_t SPECTRUM_LYRIC_TEXT_MAX_W = SPECTRUM_LYRIC_W - 8;
-constexpr size_t SPECTRUM_LYRIC_FORMATTED_BYTES = LYRICS_VIEW_TEXT_BYTES + 8U;
+constexpr int16_t SPECTRUM_LYRIC_H = 32;
+constexpr uint32_t SPECTRUM_LYRIC_POLL_FRAMES = 1U; // 复用现有帧定时器，按音频进度更新。
 
 // P1.5.3.2R.6：SegmentedColumns 调整为第一/默认样式，HorizontalMirror 第二，NeonRidge 第三。
 // SegmentedColumns 仍只消费现有16-band FFT Snapshot：每列由多个小矩形堆叠，
@@ -160,6 +157,9 @@ lv_obj_t *g_time = nullptr;
 lv_obj_t *g_spectrum_widget = nullptr;
 lv_obj_t *g_hi_res_guard = nullptr;
 lv_obj_t *g_lyric = nullptr;
+lv_obj_t *g_lyric_aux = nullptr;
+LyricsMarquee g_lyric_marquee;
+LyricsMarquee g_lyric_aux_marquee;
 lv_timer_t *g_timer = nullptr;
 lv_timer_t *g_delayed_start_timer = nullptr;
 uint32_t g_timer_period_ms = SPECTRUM_FRAME_MP3_MS;
@@ -337,6 +337,7 @@ static void spectrum_apply_style_layout()
     lv_obj_move_foreground(g_title);
     lv_obj_move_foreground(g_artist);
     lv_obj_move_foreground(g_lyric);
+    if (g_lyric_aux) lv_obj_move_foreground(g_lyric_aux);
     lv_obj_move_foreground(g_time);
     lv_obj_invalidate(g_spectrum_widget);
 }
@@ -349,9 +350,8 @@ static void spectrum_clear_current_lyric(bool reset_request)
     if (reset_request) {
         g_lyrics_requested_track = UINT32_MAX;
     }
-    if (g_lyric != nullptr) {
-        lv_label_set_text(g_lyric, "");
-    }
+    lyrics_marquee_clear(g_lyric_marquee);
+    lyrics_marquee_clear(g_lyric_aux_marquee);
 }
 
 static void spectrum_request_lyrics_if_needed(
@@ -393,24 +393,14 @@ static void spectrum_update_current_lyric(
     if (bt_audio_avrc_is_sink_mode()) {
         if (g_lyric == nullptr) return;
         BtAudioAvrcSnapshot phone = {};
-        if (!bt_audio_avrc_get_snapshot(&phone) || phone.title[0] == '\0') {
-            const char *current = lv_label_get_text(g_lyric);
-            if (current != nullptr && current[0] != '\0') {
-                spectrum_clear_current_lyric(false);
-            }
+        if (!bt_audio_avrc_get_snapshot(&phone) || !phone.title[0]) {
+            spectrum_clear_current_lyric(false);
             return;
         }
-        // 手机周期性重报 metadata 不代表歌词变了：按最终文本去重，避免无意义重绘。
-        char formatted[SPECTRUM_LYRIC_FORMATTED_BYTES] = {};
-        lyrics_text_format_balanced(
-            phone.title,
-            SPECTRUM_LYRIC_TEXT_MAX_W,
-            formatted,
-            sizeof(formatted));
-        const char *current = lv_label_get_text(g_lyric);
-        if (current == nullptr || strcmp(current, formatted) != 0) {
-            lv_label_set_text(g_lyric, formatted);
-        }
+        lyrics_marquee_static(g_lyric_marquee,phone.title);
+        lyrics_marquee_clear(g_lyric_aux_marquee);
+        g_last_lyrics_document_revision = 0U;
+        g_last_lyrics_line = UINT32_MAX;
         return;
     }
 
@@ -448,32 +438,14 @@ static void spectrum_update_current_lyric(
         return;
     }
 
-    // 只在文档或当前歌词行真正变化时触碰 LVGL 文本。
-    if (window.revision == g_last_lyrics_document_revision &&
-        window.current_line_index == g_last_lyrics_line) {
-        return;
-    }
-
     g_last_lyrics_document_revision = window.revision;
     g_last_lyrics_line = window.current_line_index;
+    const uint64_t total = audio.track_index == track_index && audio.sample_rate_hz ?
+        audio.total_frames * 1000ULL / audio.sample_rate_hz : 0U;
+    lyrics_marquee_set(g_lyric_marquee,current,position_ms,total);
+    if (extras.count) lyrics_marquee_set(g_lyric_aux_marquee,extras.lines[0],position_ms,total);
+    else lyrics_marquee_clear(g_lyric_aux_marquee);
 
-    // The spectrum reserves two text lines. Prefer one companion only when
-    // both fit in a single row; do not truncate the primary to force a third.
-    if (extras.count &&
-        lyrics_text_measure_width(current.text) <= SPECTRUM_LYRIC_TEXT_MAX_W &&
-        lyrics_text_measure_width(extras.text[0]) <= SPECTRUM_LYRIC_TEXT_MAX_W) {
-        char combined[2U * LYRICS_VIEW_TEXT_BYTES] = {};
-        snprintf(combined,sizeof(combined),"%s\n%s",current.text,extras.text[0]);
-        lv_label_set_text(g_lyric,combined);
-        return;
-    }
-    char formatted[SPECTRUM_LYRIC_FORMATTED_BYTES] = {};
-    lyrics_text_format_balanced(
-        current.text,
-        SPECTRUM_LYRIC_TEXT_MAX_W,
-        formatted,
-        sizeof(formatted));
-    lv_label_set_text(g_lyric, formatted);
 }
 
 static void spectrum_set_idle_targets()
@@ -1412,8 +1384,11 @@ void spectrum_view_create(lv_obj_t *screen)
     g_lyric = spectrum_create_label(
         g_root, "", lv_color_hex(0xE8E8E8), SPECTRUM_LYRIC_W, SPECTRUM_LYRIC_H);
     lv_obj_set_pos(g_lyric, SPECTRUM_LYRIC_X, SPECTRUM_LYRIC_Y);
-    lv_label_set_long_mode(g_lyric, LV_LABEL_LONG_WRAP);
-    lv_obj_set_style_text_line_space(g_lyric, SPECTRUM_LYRIC_LINE_SPACE, 0);
+    g_lyric_aux = spectrum_create_label(
+        g_root, "", lv_color_hex(0xAEB5BF), SPECTRUM_LYRIC_W, SPECTRUM_LYRIC_H);
+    if (g_lyric_aux) lv_obj_set_pos(g_lyric_aux,SPECTRUM_LYRIC_X,SPECTRUM_LYRIC_Y+SPECTRUM_LYRIC_H);
+    lyrics_marquee_bind(g_lyric_marquee,g_lyric,0xAEB5BF,0xE8E8E8);
+    lyrics_marquee_bind(g_lyric_aux_marquee,g_lyric_aux,0x737D8B,0xAEB5BF);
 
     g_time = spectrum_create_label(g_root, "0:00", lv_color_hex(0x7E8998), 180, 30);
     lv_obj_align(g_time, LV_ALIGN_BOTTOM_MID, 0, -38);

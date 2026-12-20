@@ -16,10 +16,7 @@ src=r'''
 #include <cstdio>
 #include <cstring>
 #include "lyrics_service.h"
-static int32_t lyrics_text_measure_width(const char *text) {
-    return strlen(text)>30 ? 500 : 120;
-}
-'''+section("static constexpr int32_t LYRICS_LINE_X", "static constexpr uint32_t LYRICS_POLL_MS")+section("struct LyricsLayout", "static lv_obj_t *g_root")+section("static constexpr int32_t kAuxLineHeight", "static lv_timer_t *g_poll_timer")+section("static bool lyrics_view_current_needs_two_lines", "static void lyrics_view_apply_line_role")+r'''
+'''+section("static constexpr int32_t LYRICS_LINE_X", "static constexpr uint32_t LYRICS_POLL_MS")+section("struct LyricsLayout", "static lv_obj_t *g_root")+section("static constexpr int32_t kAuxLineHeight", "static lv_timer_t *g_poll_timer")+section("static LyricsLayout lyrics_view_build_layout", "static void lyrics_view_apply_line_role")+r'''
 int main() {
     constexpr int header_end=113, footer_begin=410;
     for (auto mode : {LyricsDisplayMode::Original, LyricsDisplayMode::OriginalTranslation,
@@ -30,7 +27,7 @@ int main() {
             w.lines[2].valid=w.lines[2].current=true;
             strcpy(w.lines[2].text,wide?"This line is deliberately too long to fit in one row":"short");
             auto layout=lyrics_view_build_layout(w);
-            assert(layout.current_two_lines==wide);
+            assert(layout.primary_h==LYRICS_CURRENT_SINGLE_H);
             assert(layout.h[2]==layout.primary_h+layout.aux_slots*kAuxLineHeight);
             size_t top=layout.aux_slots?1:0, bottom=layout.aux_slots?3:4;
             assert(layout.y[top]>=header_end);

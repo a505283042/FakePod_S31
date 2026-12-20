@@ -170,7 +170,7 @@ int main() {
         lyrics_build_window(d,10500,LyricsDisplayMode::All,LYRICS_USE_DISPLAY_MODE,&snap,&extras);
         assert(!strcmp(snap.lines[2].text,"星") && snap.lines[2].word_timed &&
                snap.lines[2].active_word_progress_permille == 500);
-        assert(extras.count == 2 && !strcmp(extras.text[0],"Star") && !strcmp(extras.text[1],"Hoshi"));
+        assert(extras.count == 2 && !strcmp(extras.lines[0].text,"Star") && !strcmp(extras.lines[1].text,"Hoshi"));
         snap = {}; extras = {};
         lyrics_build_window(d,10500,LyricsDisplayMode::Romanization,LYRICS_USE_DISPLAY_MODE,&snap,&extras);
         assert(!strcmp(snap.lines[2].text,"Hoshi") && !snap.lines[2].word_timed);
@@ -214,7 +214,7 @@ int main() {
         LyricsWindowSnapshot snap = {};
         LyricsWindowExtras extras = {};
         lyrics_build_window(d,10500,LyricsDisplayMode::All,LYRICS_USE_DISPLAY_MODE,&snap,&extras);
-        assert(extras.count == 2 && !strcmp(extras.text[0],"译甲") && !strcmp(extras.text[1],"Roma"));
+        assert(extras.count == 2 && !strcmp(extras.lines[0].text,"译甲") && !strcmp(extras.lines[1].text,"Roma"));
         snap = {}; extras = {};
         lyrics_build_window(d,12000,LyricsDisplayMode::All,LYRICS_USE_DISPLAY_MODE,&snap,&extras);
         assert(!strcmp(snap.lines[2].text,"B") && extras.count == 0); // never repeat previous translation
@@ -234,6 +234,27 @@ int main() {
         d = parse("[tool:LDDC test]\n[00:01.00]A\n[00:01.00]B\n");
         assert(!(lyrics_available_modes(d)&lyrics_mode_bit(LyricsDisplayMode::Translation)));
         release(d); puts("PASS LDDC paired timing evidence vs ambiguous pair");
+    }
+    {
+        auto d = parse("[00:10.00]<00:10.00>one <00:11.00>two<00:12.00>\n[00:15.00]next\n");
+        LyricsWindowSnapshot snap = {};
+        lyrics_build_window(d,11500,LyricsDisplayMode::Original,LYRICS_USE_DISPLAY_MODE,&snap,nullptr);
+        assert(snap.lines[2].current && snap.lines[2].word_timed);
+        assert(snap.lines[2].end_ms == 12000 && snap.lines[2].has_explicit_end);
+        assert(snap.lines[2].active_word_progress_permille == 500);
+        release(d); puts("PASS timed line deadline uses last word end before next line");
+    }
+    {
+        auto d = parse("[00:10.00]original\n[00:14.00]next\n");
+        auto extra = parse("[00:10.00]<00:10.00>trans <00:11.00>late<00:12.00>\n[00:20.00]later\n");
+        d.translation = lyrics_take_optional_document(&extra);
+        LyricsWindowSnapshot snap = {};
+        LyricsWindowExtras extras = {};
+        lyrics_build_window(d,11500,LyricsDisplayMode::All,LYRICS_USE_DISPLAY_MODE,&snap,&extras);
+        assert(!snap.lines[2].word_timed && snap.lines[2].end_ms == 14000);
+        assert(extras.count == 1 && extras.lines[0].word_timed);
+        assert(extras.lines[0].end_ms == 12000 && extras.lines[0].active_word_progress_permille == 500);
+        release(d); puts("PASS companion follows independent timed words");
     }
     {
         auto d = parse("[00:01.00]A\n");

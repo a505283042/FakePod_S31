@@ -45,11 +45,10 @@ static constexpr int32_t LYRICS_CENTER_Y = 232;
 static constexpr int32_t LYRICS_FAR_H = 30;
 static constexpr int32_t LYRICS_NEAR_H = 32;
 static constexpr int32_t LYRICS_CURRENT_SINGLE_H = 34;
-static constexpr int32_t LYRICS_CURRENT_DOUBLE_H = 62;
 static constexpr int32_t LYRICS_SENTENCE_GAP = 14;
 static constexpr int32_t LYRICS_FAR_GAP = 12;
 static constexpr int32_t LYRICS_CURRENT_LINE_SPACE = 2;
-static constexpr uint32_t LYRICS_POLL_MS = 120U;
+static constexpr uint32_t LYRICS_POLL_MS = 40U;
 static constexpr uint32_t LYRICS_MOTION_MS = 33U;
 static constexpr uint32_t LYRICS_TRANSITION_MS = 300U;
 // P1.5R.1.2：歌词平滑动画属于装饰层，触摸期间及松手后短窗口直接让路。
@@ -75,7 +74,6 @@ struct LyricsLayout
 {
     int32_t y[LYRICS_VIEW_WINDOW_LINES] = {};
     int32_t h[LYRICS_VIEW_WINDOW_LINES] = {};
-    bool current_two_lines = false;
     int32_t primary_h = LYRICS_CURRENT_SINGLE_H;
     uint8_t aux_slots = 0;
 };
@@ -90,6 +88,8 @@ static lv_obj_t *g_language_button = nullptr;
 static lv_obj_t *g_language_label = nullptr;
 static lv_obj_t *g_language_menu = nullptr;
 static lv_obj_t *g_aux_lines[2] = {};
+static LyricsMarquee g_primary_marquee;
+static LyricsMarquee g_aux_marquees[2];
 static uint16_t g_language_modes = 0;
 static LyricsDisplayMode g_language_effective = LyricsDisplayMode::Original;
 static constexpr int32_t kAuxLineHeight = 30;
@@ -964,22 +964,12 @@ static bool lyrics_view_overlay_volume_gesture_update()
     return true;
 }
 
-static bool lyrics_view_current_needs_two_lines(const LyricsWindowSnapshot &window)
-{
-    const LyricsWindowLine &current = window.lines[2];
-    if (!current.valid || !current.current || current.text[0] == '\0') {
-        return false;
-    }
-    return lyrics_text_measure_width(current.text) > (LYRICS_LINE_W - 8);
-}
-
 static LyricsLayout lyrics_view_build_layout(const LyricsWindowSnapshot &window)
 {
     LyricsLayout layout = {};
-    layout.current_two_lines = lyrics_view_current_needs_two_lines(window);
     layout.h[0] = LYRICS_FAR_H;
     layout.h[1] = LYRICS_NEAR_H;
-    layout.primary_h = layout.current_two_lines ? LYRICS_CURRENT_DOUBLE_H : LYRICS_CURRENT_SINGLE_H;
+    layout.primary_h = LYRICS_CURRENT_SINGLE_H;
     layout.aux_slots = window.effective_mode == LyricsDisplayMode::All ? 2U :
         (window.effective_mode == LyricsDisplayMode::OriginalTranslation ||
          window.effective_mode == LyricsDisplayMode::OriginalRomanization) ? 1U : 0U;
@@ -1009,11 +999,11 @@ static void lyrics_view_apply_line_role(size_t slot, const LyricsLayout &layout,
     lv_obj_set_style_text_line_space(line, is_current ? LYRICS_CURRENT_LINE_SPACE : 0, 0);
 
     if (is_current) {
-        lv_label_set_long_mode(line, LV_LABEL_LONG_WRAP);
+        lv_label_set_long_mode(line, LV_LABEL_LONG_CLIP);
         lv_obj_set_style_text_color(line, lv_color_hex(LYRICS_ACCENT_RGB), 0);
         lv_obj_set_style_text_opa(line, LV_OPA_COVER, 0);
     } else {
-        lv_label_set_long_mode(line, LV_LABEL_LONG_DOT);
+        lv_label_set_long_mode(line, slot == 2U ? LV_LABEL_LONG_CLIP : LV_LABEL_LONG_DOT);
         const bool near_center = slot == 1U || slot == 2U || slot == 3U;
         lv_obj_set_style_text_color(
             line, near_center ? lv_color_hex(0xAEB5BF) : lv_color_hex(0x6F7782), 0);
@@ -1050,13 +1040,15 @@ static void lyrics_view_clear_lines()
 {
     lyrics_view_cancel_motion(false);
     g_have_layout = false;
-    for (auto *aux : g_aux_lines) {
-        if (aux) { lv_label_set_text(aux,""); lv_obj_add_flag(aux,LV_OBJ_FLAG_HIDDEN); }
+    lyrics_marquee_clear(g_primary_marquee);
+    for (size_t i = 0; i < 2; ++i) {
+        lyrics_marquee_clear(g_aux_marquees[i]);
+        if (g_aux_lines[i]) lv_obj_add_flag(g_aux_lines[i], LV_OBJ_FLAG_HIDDEN);
     }
     for (size_t i = 0U; i < LYRICS_VIEW_WINDOW_LINES; ++i) {
         if (g_lines[i] != nullptr) {
             lv_label_set_text(g_lines[i], "");
-            lv_label_set_long_mode(g_lines[i], LV_LABEL_LONG_DOT);
+            lv_label_set_long_mode(g_lines[i], i == 2U ? LV_LABEL_LONG_CLIP : LV_LABEL_LONG_DOT);
             lv_obj_set_style_text_color(g_lines[i], lv_color_hex(0x6F7782), 0);
             lv_obj_set_style_text_opa(g_lines[i], LV_OPA_COVER, 0);
             lv_obj_set_style_text_line_space(g_lines[i], 0, 0);
@@ -1099,32 +1091,16 @@ static void lyrics_view_apply_ready_window(const LyricsWindowSnapshot &window, b
             continue;
         }
         const LyricsWindowLine &line = window.lines[i];
-        const char *display_text = line.valid ? line.text : "";
-        char formatted[LYRICS_VIEW_TEXT_BYTES + 8U] = {};
-        if (line.valid && line.current) {
-            lyrics_text_format_balanced(
-                line.text,
-                LYRICS_LINE_W - 8,
-                formatted,
-                sizeof(formatted));
-            display_text = formatted;
-        }
-        // 手机歌词只占中间一行，其余四行长期为空；重复写空串会让整片歌词区域
-        // 每次都重绘，所以只写内容真正变化的行。
-        const char *current_text = lv_label_get_text(g_lines[i]);
-        if (current_text == nullptr || strcmp(current_text, display_text) != 0) {
-            lv_label_set_text(g_lines[i], display_text);
-        }
+        if (i != 2U) lyrics_view_label_set_text_if_changed(g_lines[i], line.valid ? line.text : "");
         lyrics_view_apply_line_role(i, new_layout, line.current);
     }
 
     for (size_t i = 0U; i < 2U; ++i) {
         if (!g_aux_lines[i]) continue;
         if (extras && i < extras->count && i < new_layout.aux_slots) {
-            lyrics_view_label_set_text_if_changed(g_aux_lines[i],extras->text[i]);
             lv_obj_remove_flag(g_aux_lines[i],LV_OBJ_FLAG_HIDDEN);
         } else {
-            lyrics_view_label_set_text_if_changed(g_aux_lines[i],"");
+            lyrics_marquee_clear(g_aux_marquees[i]);
             lv_obj_add_flag(g_aux_lines[i],LV_OBJ_FLAG_HIDDEN);
         }
     }
@@ -1261,6 +1237,7 @@ static void lyrics_view_apply_phone_snapshot(const BtAudioAvrcSnapshot &phone)
     window.lines[2].valid = true;
     window.lines[2].current = true;
     lyrics_view_apply_ready_window(window, false);
+    lyrics_marquee_static(g_primary_marquee, window.lines[2].text);
 }
 
 static void lyrics_view_request_if_needed(uint32_t track_index)
@@ -1480,6 +1457,15 @@ static void lyrics_view_timer_cb(lv_timer_t *timer)
         lyrics_view_apply_window_state(window, animate_forward, &extras);
     }
 
+    if (window.state == LyricsLoadState::Ready) {
+        const uint64_t total = audio_ok && audio.track_index == track_index ? lyrics_view_total_ms(audio) : 0U;
+        lyrics_marquee_set(g_primary_marquee, window.lines[2], position_ms, total);
+        for (size_t i = 0; i < 2; ++i) {
+            if (i < extras.count) lyrics_marquee_set(g_aux_marquees[i],extras.lines[i],position_ms,total);
+            else lyrics_marquee_clear(g_aux_marquees[i]);
+        }
+    }
+
     if (audio_ok && audio.track_index == track_index) {
         g_last_playback_revision = audio.playback_revision;
         g_last_seek_revision = audio.seek_revision;
@@ -1530,8 +1516,10 @@ void lyrics_view_create(lv_obj_t *screen)
         lv_obj_set_pos(g_lines[i], LYRICS_LINE_X, 112 + static_cast<int32_t>(i) * 48);
     }
 
+    lyrics_marquee_bind(g_primary_marquee,g_lines[2],0xAEB5BF,LYRICS_ACCENT_RGB);
     for (size_t i = 0U; i < 2U; ++i) {
         g_aux_lines[i] = lyrics_view_create_label(g_root,"",lv_color_hex(0xAEB5BF),LYRICS_LINE_W,kAuxLineHeight);
+        lyrics_marquee_bind(g_aux_marquees[i],g_aux_lines[i],0x737D8B,0xAEB5BF);
         if (g_aux_lines[i]) lv_obj_add_flag(g_aux_lines[i],LV_OBJ_FLAG_HIDDEN);
     }
     g_language_button = lv_button_create(g_root);

@@ -13,3 +13,24 @@ bool lyrics_text_format_balanced(
     int32_t max_width,
     char *out,
     size_t out_size);
+
+
+#include "lvgl.h"
+#include "lyrics_service.h"
+
+// One persistent label-sized draw region per row; no child per word.
+struct LyricsMarquee {
+    lv_obj_t *obj = nullptr;
+    const lv_font_t *font = nullptr;
+    char text[LYRICS_VIEW_TEXT_BYTES] = {};
+    uint32_t base_rgb = 0;
+    uint32_t accent_rgb = 0;
+    int32_t width = 0, viewport = 0, offset = 0, highlight = 0;
+    uint16_t completed = UINT16_MAX, begin = UINT16_MAX, end = UINT16_MAX;
+    int32_t completed_px = 0, begin_px = 0, end_px = 0;
+};
+void lyrics_marquee_bind(LyricsMarquee &s, lv_obj_t *obj, uint32_t base_rgb, uint32_t accent_rgb);
+void lyrics_marquee_set(LyricsMarquee &s, const LyricsWindowLine &line,
+                        uint64_t position, uint64_t track_end);
+void lyrics_marquee_static(LyricsMarquee &s, const char *text);
+void lyrics_marquee_clear(LyricsMarquee &s);
