@@ -146,6 +146,10 @@ static void runtime_boot_nas_sync_update()
 static AudioOutputMode runtime_audio_output_mode(DeviceAudioOutputMode mode)
 {
     switch (mode) {
+        case DeviceAudioOutputMode::MediumHeadphones:
+            return AudioOutputMode::MediumHeadphones;
+        case DeviceAudioOutputMode::LineDirect:
+            return AudioOutputMode::LineDirect;
         case DeviceAudioOutputMode::HighImpedanceHeadphones:
             return AudioOutputMode::HighImpedanceHeadphones;
         case DeviceAudioOutputMode::LineOut:
@@ -307,6 +311,9 @@ void system_runtime_update()
                     runtime_audio_output_mode(settings_snapshot.audio_output_mode), true)) {
                 ESP_LOGW(TAG, "恢复CS43131输出档失败：%s；继续使用普通耳机安全档",
                     device_settings_audio_output_mode_name(settings_snapshot.audio_output_mode));
+            }
+            if (!audio_service_set_pcm_filter(settings_snapshot.pcm_filter, true)) {
+                ESP_LOGW(TAG, "恢复PCM滤波器失败");
             }
             if (!audio_service_set_nsf_gain_compensation_db(
                     settings_snapshot.nsf_gain_compensation_db)) {

@@ -1,3 +1,4 @@
+#include "../../audio/reference_dac_tuning.h"
 #include "cs43131.h"
 
 #include "freertos/FreeRTOS.h"
@@ -60,7 +61,7 @@ static constexpr uint32_t REG_PCM_PATH_CONTROL_2 = 0x090004;
 static constexpr uint32_t REG_CLASS_H_CONTROL = 0x0B0000;
 static constexpr uint32_t REG_POP_FREE_POWER_UP_1 = 0x010010;
 
-static constexpr uint8_t PCM_TEST_VOLUME_MINUS_20_DB = 0x28;
+static constexpr uint8_t PCM_INITIAL_VOLUME = 0x00;
 static constexpr uint8_t PCM_PATH_SOFT_RAMP_MUTED = 0xEF;
 static constexpr uint8_t PCM_PATH_SOFT_RAMP_UNMUTED = 0xEC;
 static constexpr int HP_PDN_DONE_WAIT_MS = 100;
@@ -83,14 +84,40 @@ static bool cs43131_output_profile_regs(
             *class_h = 0x1C;
             *hp_output = 0x20;
             return true;
+        case Cs43131OutputProfile::MediumHeadphones:
+            *class_h = 0x1C;
+            *hp_output = 0x10;
+            return true;
+        case Cs43131OutputProfile::LineDirect:
         case Cs43131OutputProfile::LineOut:
-            // 高阻线路负载：HV_EN=1 + OUT_FS=11 + +1dB_EN=1 -> 2.0 Vrms。
+            // Reference: HV_EN=1, OUT_FS=11, +1dB_EN=0 -> 1.73 Vrms.
             *class_h = 0x1E;
-            *hp_output = 0x31;
+            *hp_output = 0x30;
             return true;
         default:
             return false;
     }
+}
+
+static esp_err_t verify_reg(uint32_t address, uint8_t expected)
+{
+    uint8_t actual = 0;
+    const esp_err_t ret = cs43131_read_reg(address, &actual);
+    if (ret != ESP_OK) return ret;
+    if (actual != expected) {
+        ESP_LOGE(TAG, "DAC readback mismatch reg=0x%06lX actual=0x%02X expected=0x%02X",
+            static_cast<unsigned long>(address), actual, expected);
+        return ESP_FAIL;
+    }
+    return ESP_OK;
+}
+
+esp_err_t cs43131_set_pcm_filter(uint8_t filter)
+{
+    if (filter >= reference_dac::filter_count) return ESP_ERR_INVALID_ARG;
+    const uint8_t value = reference_dac::filter_regs[filter];
+    const esp_err_t ret = cs43131_write_reg(REG_PCM_FILTER_OPTION, value);
+    return ret == ESP_OK ? verify_reg(REG_PCM_FILTER_OPTION, value) : ret;
 }
 
 static esp_err_t cs43131_write_output_profile(Cs43131OutputProfile profile)
@@ -103,6 +130,8 @@ static esp_err_t cs43131_write_output_profile(Cs43131OutputProfile profile)
 
     esp_err_t ret = cs43131_write_reg(REG_CLASS_H_CONTROL, class_h);
     if (ret == ESP_OK) ret = cs43131_write_reg(REG_HP_OUTPUT_CONTROL, hp_output);
+    if (ret == ESP_OK) ret = verify_reg(REG_CLASS_H_CONTROL, class_h);
+    if (ret == ESP_OK) ret = verify_reg(REG_HP_OUTPUT_CONTROL, hp_output);
     return ret;
 }
 
@@ -464,8 +493,9 @@ esp_err_t cs43131_read_asp_status(uint8_t *status)
 }
 
 
-esp_err_t cs43131_prepare_headphone_playback(Cs43131OutputProfile profile)
+esp_err_t cs43131_prepare_headphone_playback(Cs43131OutputProfile profile, uint8_t filter)
 {
+    if (filter >= reference_dac::filter_count) return ESP_ERR_INVALID_ARG;
     if (!g_ready || g_device == nullptr) {
         return ESP_ERR_INVALID_STATE;
     }
@@ -477,7 +507,7 @@ esp_err_t cs43131_prepare_headphone_playback(Cs43131OutputProfile profile)
     }
 
 #if APP_DIAG_AUDIO_POP
-    ESP_LOGI(TAG, "正在配置 PCM 耳放输出：profile=%u classH=0x%02X hp=0x%02X，PCM数字音量=-20dB",
+    ESP_LOGI(TAG, "正在配置 PCM 耳放输出：profile=%u classH=0x%02X hp=0x%02X，PCM数字音量=0dB（静音）",
         static_cast<unsigned>(profile), class_h, hp_output);
 #endif
 
@@ -488,10 +518,10 @@ esp_err_t cs43131_prepare_headphone_playback(Cs43131OutputProfile profile)
 
     // 在耳放仍处于掉电状态时先设置模拟满量程、PCM滤波和低数字音量。
     const RegValue config[] = {
-        {REG_PCM_FILTER_OPTION, 0x02},
-        {REG_PCM_VOLUME_B, PCM_TEST_VOLUME_MINUS_20_DB},
-        {REG_PCM_VOLUME_A, PCM_TEST_VOLUME_MINUS_20_DB},
         {REG_PCM_PATH_CONTROL_1, PCM_PATH_SOFT_RAMP_MUTED},
+        {REG_PCM_FILTER_OPTION, reference_dac::filter_regs[filter]},
+        {REG_PCM_VOLUME_B, PCM_INITIAL_VOLUME},
+        {REG_PCM_VOLUME_A, PCM_INITIAL_VOLUME},
         {REG_PCM_PATH_CONTROL_2, 0x00},
         {REG_CLASS_H_CONTROL, class_h},
         {REG_HP_OUTPUT_CONTROL, hp_output},
@@ -507,6 +537,11 @@ esp_err_t cs43131_prepare_headphone_playback(Cs43131OutputProfile profile)
             return ret;
         }
     }
+
+    esp_err_t checked = verify_reg(REG_PCM_FILTER_OPTION, reference_dac::filter_regs[filter]);
+    if (checked == ESP_OK) checked = verify_reg(REG_CLASS_H_CONTROL, class_h);
+    if (checked == ESP_OK) checked = verify_reg(REG_HP_OUTPUT_CONTROL, hp_output);
+    if (checked != ESP_OK) return checked;
 
     uint8_t power = 0;
     esp_err_t ret = cs43131_read_reg(REG_POWER_DOWN, &power);
@@ -607,6 +642,8 @@ esp_err_t cs43131_switch_headphone_output_profile(Cs43131OutputProfile profile)
 
     if (ret == ESP_OK) ret = cs43131_write_reg(REG_CLASS_H_CONTROL, class_h);
     if (ret == ESP_OK) ret = cs43131_write_reg(REG_HP_OUTPUT_CONTROL, hp_output);
+    if (ret == ESP_OK) ret = verify_reg(REG_CLASS_H_CONTROL, class_h);
+    if (ret == ESP_OK) ret = verify_reg(REG_HP_OUTPUT_CONTROL, hp_output);
     if (ret == ESP_OK) ret = cs43131_write_reg(REG_POP_FREE_POWER_UP_1, 0x99);
     if (ret == ESP_OK) ret = cs43131_write_reg(REG_POP_FREE_POWER_UP_2, 0x20);
     if (ret == ESP_OK) ret = cs43131_write_reg(REG_POWER_DOWN, power);

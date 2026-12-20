@@ -2899,6 +2899,10 @@ static bool player_home_volume_gesture_update()
             return true;
         }
 
+        if (snapshot.wired_line_direct) {
+            if (drag.released) gesture_router_ack_vertical_adjust_release(drag.sequence);
+            return true;
+        }
         g_volume_dragging = true;
         g_volume_drag_sequence = drag.sequence;
         g_volume_drag_start_percent = snapshot.volume_percent;
@@ -3925,8 +3929,14 @@ static void player_home_refresh_transport_controls(const AudioStateSnapshot *sna
     if (snapshot != nullptr && !g_volume_dragging) {
         player_home_slider_set_value_if_changed(g_volume_slider, snapshot->volume_percent);
 
+        if (g_volume_slider) {
+            if (snapshot->wired_line_direct) lv_obj_add_state(g_volume_slider, LV_STATE_DISABLED);
+            else lv_obj_remove_state(g_volume_slider, LV_STATE_DISABLED);
+        }
         if (snapshot->user_muted) {
             player_home_label_set_text_if_changed(g_volume_label, "静音");
+        } else if (snapshot->wired_line_direct) {
+            player_home_label_set_text_if_changed(g_volume_label, "直通0dB");
         } else {
             char volume[16] = {};
             snprintf(

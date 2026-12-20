@@ -1,3 +1,4 @@
+#include "../audio/reference_dac_tuning.h"
 #include "device_settings.h"
 
 #include <stdio.h>
@@ -104,7 +105,7 @@ static bool usb_mode_valid(uint8_t raw)
 
 static bool audio_output_mode_valid(uint8_t raw)
 {
-    return raw <= static_cast<uint8_t>(DeviceAudioOutputMode::HighImpedanceHeadphones);
+    return raw <= static_cast<uint8_t>(DeviceAudioOutputMode::LineDirect);
 }
 
 static bool aux_key_mode_valid(uint8_t raw)
@@ -282,8 +283,12 @@ esp_err_t device_settings_init()
         g_settings.wifi_enabled = u8 != 0U;
         g_wifi_setting_explicit = true;
     }
+    if (nvs_get_u8(handle, "pcmflt", &u8) == ESP_OK && u8 < reference_dac::filter_count) {
+        g_settings.pcm_filter = u8;
+    }
     if (nvs_get_u8(handle, "audioout", &u8) == ESP_OK && audio_output_mode_valid(u8)) {
-        g_settings.audio_output_mode = static_cast<DeviceAudioOutputMode>(u8);
+        g_settings.audio_output_mode = u8 == static_cast<uint8_t>(DeviceAudioOutputMode::LineDirect)
+            ? DeviceAudioOutputMode::LineOut : static_cast<DeviceAudioOutputMode>(u8);
     }
     if (nvs_get_u8(handle, "bright", &u8) == ESP_OK && u8 >= 5U && u8 <= 100U) {
         g_settings.brightness_level = u8;
@@ -531,10 +536,28 @@ esp_err_t device_settings_set_audio_output_mode(DeviceAudioOutputMode mode)
     if (!audio_output_mode_valid(static_cast<uint8_t>(mode))) return ESP_ERR_INVALID_ARG;
     const DeviceAudioOutputMode old = g_settings.audio_output_mode;
     g_settings.audio_output_mode = mode;
-    const esp_err_t ret = commit_u8("audioout", static_cast<uint8_t>(mode));
+    const esp_err_t ret = commit_u8("audioout", static_cast<uint8_t>(mode == DeviceAudioOutputMode::LineDirect
+        ? DeviceAudioOutputMode::LineOut : mode));
     if (ret != ESP_OK) g_settings.audio_output_mode = old;
     log_commit_failure("audioout", ret);
     return ret;
+}
+
+esp_err_t device_settings_set_pcm_filter(uint8_t filter)
+{
+    if (filter >= reference_dac::filter_count) return ESP_ERR_INVALID_ARG;
+    const uint8_t previous = g_settings.pcm_filter;
+    g_settings.pcm_filter = filter;
+    const esp_err_t ret = commit_u8("pcmflt", filter);
+    if (ret != ESP_OK) g_settings.pcm_filter = previous;
+    log_commit_failure("pcmflt", ret);
+    return ret;
+}
+
+const char *device_settings_pcm_filter_name(uint8_t filter)
+{
+    static const char *names[] = {"快速最小相位", "快速线性相位", "慢速最小相位", "慢速线性相位", "NOS模拟"};
+    return filter < reference_dac::filter_count ? names[filter] : "未知";
 }
 
 esp_err_t device_settings_set_brightness_level(uint8_t level)
@@ -889,9 +912,11 @@ const char *device_settings_usb_mode_name(DeviceUsbMode mode)
 const char *device_settings_audio_output_mode_name(DeviceAudioOutputMode mode)
 {
     switch (mode) {
-        case DeviceAudioOutputMode::NormalHeadphones: return "普通耳机";
-        case DeviceAudioOutputMode::LineOut: return "线路输出";
-        case DeviceAudioOutputMode::HighImpedanceHeadphones: return "高阻耳机";
+        case DeviceAudioOutputMode::NormalHeadphones: return "低 0.5V";
+        case DeviceAudioOutputMode::MediumHeadphones: return "中 1.0V";
+        case DeviceAudioOutputMode::LineDirect: return "直通 0dB";
+        case DeviceAudioOutputMode::LineOut: return "线路 1.73V";
+        case DeviceAudioOutputMode::HighImpedanceHeadphones: return "高 1.41V";
         default: return "未知";
     }
 }
@@ -901,7 +926,9 @@ const char *device_settings_audio_output_level_name(DeviceAudioOutputMode mode)
     switch (mode) {
         // 三档由 AudioTask 安全切换 CS43131 OUT_FS/HV_EN；高阻耳机保持 HV_EN=0 的完整负载范围。
         case DeviceAudioOutputMode::NormalHeadphones: return "0.5 Vrms";
-        case DeviceAudioOutputMode::LineOut: return "2.0 Vrms";
+        case DeviceAudioOutputMode::MediumHeadphones: return "1.0 Vrms";
+        case DeviceAudioOutputMode::LineDirect:
+        case DeviceAudioOutputMode::LineOut: return "1.73 Vrms";
         case DeviceAudioOutputMode::HighImpedanceHeadphones: return "1.41 Vrms";
         default: return "--";
     }

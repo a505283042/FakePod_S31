@@ -466,6 +466,7 @@ bool player_control_toggle_mute()
 {
     AudioStateSnapshot snapshot = {};
     if (!audio_service_get_snapshot(&snapshot) || !snapshot.ready) return false;
+    if (snapshot.wired_line_direct) return audio_service_set_mute(!snapshot.user_muted, true);
     if (bt_audio_avrc_is_sink_mode()) {
         if (snapshot.volume_percent > 0U) {
             g_phone_volume_before_mute = snapshot.volume_percent;

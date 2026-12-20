@@ -44,7 +44,7 @@ struct PersistentStateData
     bool schema_valid = false;
     bool has_volume = false;
     bool has_loop_mode = false;
-    uint8_t volume = 50U;
+    uint8_t volume = 35U;
     PlayerLoopMode loop_mode = PlayerLoopMode::Sequential;
     PersistentResumeData resume = {};
     char *local_path = nullptr; // independent TF last-selected track
@@ -281,7 +281,7 @@ esp_err_t persistent_state_init()
     persistent_resume_clear(&g_state.resume);
     persistent_free_string(&g_state.local_path);
     g_state = {};
-    g_state.volume = 50U;
+    g_state.volume = 35U;
     g_state.loop_mode = PlayerLoopMode::Sequential;
 
     // 不自动 nvs_flash_erase()：未来 Wi-Fi/其他 APP 也会共享默认 NVS 分区，

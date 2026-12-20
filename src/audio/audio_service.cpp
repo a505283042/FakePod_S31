@@ -1,3 +1,4 @@
+#include "reference_dac_tuning.h"
 #include "audio_service.h"
 #include "bt_audio_source.h"
 #include "bt_audio_sink.h"
@@ -124,6 +125,7 @@ enum class AudioCommandType : uint8_t
     Seek,
     SetVolume,
     SetOutputMode,
+    SetPcmFilter,
     SetMute,
     MusicDeepSuspend,
     MusicDeepRestore,
@@ -151,7 +153,8 @@ struct AudioRequest
     MediaFormat format = MediaFormat::Unknown;
     bool has_technical_info = false;
     MediaTechnicalInfo technical_info = {};
-    uint8_t volume_percent = 50;
+    uint8_t volume_percent = 35;
+    uint8_t pcm_filter = 0;
     AudioOutputMode output_mode = AudioOutputMode::NormalHeadphones;
     bool mute = false;
     bool bt_sink_enable = false;
@@ -260,8 +263,9 @@ static uint32_t g_video_seek_discard_frames = 0U;
 
 static void audio_task_reset_music_last_pcm();
 
-static uint8_t g_task_volume_percent = 50U;
+static uint8_t g_task_volume_percent = 35U;
 static volatile uint8_t g_nsf_gain_compensation_db = 3U;
+static uint8_t g_task_pcm_filter = 0;
 static AudioOutputMode g_task_output_mode = AudioOutputMode::NormalHeadphones;
 static bool g_task_user_muted = false;
 static uint32_t g_flac_starve_grace_attempts = 0;
@@ -312,7 +316,7 @@ static uint16_t g_video_mp3_channels = 0U;
 static uint16_t g_video_mp3_bits_per_sample = 0U;
 // Video 音量与 g_task_volume_percent 分离；只在 Video MP3 活动期间写入 CS43131。
 static portMUX_TYPE g_video_mp3_volume_mux = portMUX_INITIALIZER_UNLOCKED;
-static uint8_t g_video_mp3_volume_percent = 50U;
+static uint8_t g_video_mp3_volume_percent = 35U;
 static bool g_video_mp3_volume_initialized = false;
 static bool g_video_mp3_volume_pending = false;
 struct VideoMp3TimingStats
@@ -601,6 +605,15 @@ static bool g_pipeline_i2s_started = false;
 static bool g_pipeline_asp_enabled = false;
 static bool g_pipeline_headphone_enabled = false;
 static int32_t g_pcm_block[AUDIO_STREAM_FRAMES * 2] = {};
+// Only AudioTask owns this state. Keep source PCM intact for FFT and Bluetooth.
+static int32_t g_reference_pcm_block[AUDIO_STREAM_FRAMES * 2] = {};
+static reference_dac::VolumePlan g_reference_plan = reference_dac::plan(35);
+static uint8_t g_reference_steps = 0;
+static float g_reference_gain = 1.f;
+static float g_reference_target_gain = 1.f;
+static bool g_reference_valid = false;
+static esp_err_t reference_write_pcm32(const int32_t *pcm, size_t frames, uint32_t timeout);
+
 
 // AudioTask-only: bounded drain before pause and natural EOF. Never hold the
 // BT spinlock while sleeping: the A2DP callback must keep draining concurrently.
@@ -798,6 +811,7 @@ static void audio_task_publish_snapshot()
             ? UINT32_MAX
             : g_decode_workspace.decoded_capacity);
     snapshot.volume_percent = g_task_volume_percent;
+    snapshot.wired_line_direct = g_task_output_mode == AudioOutputMode::LineDirect && !g_music_bt_only;
     snapshot.user_muted = g_task_user_muted;
 
     portENTER_CRITICAL(&g_snapshot_mux);
@@ -1113,6 +1127,7 @@ static const char *audio_command_name(AudioCommandType type)
         case AudioCommandType::Seek: return "SEEK";
         case AudioCommandType::SetVolume: return "VOLUME";
         case AudioCommandType::SetOutputMode: return "OUTPUT_MODE";
+        case AudioCommandType::SetPcmFilter: return "PCM_FILTER";
         case AudioCommandType::SetMute: return "MUTE";
         case AudioCommandType::BluetoothSinkEnable: return "BT_SINK_OUTPUT";
         case AudioCommandType::MusicDeepSuspend: return "MUSIC_DEEP_SUSPEND";
@@ -1301,8 +1316,7 @@ static esp_err_t audio_task_fade_video_output_to_zero(uint32_t sample_rate_hz)
                 (static_cast<int64_t>(start_right) * static_cast<int64_t>(remaining)) /
                 static_cast<int64_t>(denominator));
         }
-        const esp_err_t ret = i2s_output_stream_write_pcm32(
-            g_pcm_block, frames, AUDIO_I2S_WRITE_TIMEOUT_MS);
+        const esp_err_t ret = reference_write_pcm32(g_pcm_block, frames, AUDIO_I2S_WRITE_TIMEOUT_MS);
         if (ret != ESP_OK) {
             audio_task_reset_video_last_pcm();
             return ret;
@@ -1369,8 +1383,7 @@ static esp_err_t audio_task_fade_music_output_to_zero(uint32_t sample_rate_hz)
                 (static_cast<int64_t>(start_right) * static_cast<int64_t>(remaining)) /
                 static_cast<int64_t>(denominator));
         }
-        const esp_err_t ret = i2s_output_stream_write_pcm32(
-            g_pcm_block, frames, AUDIO_I2S_WRITE_TIMEOUT_MS);
+        const esp_err_t ret = reference_write_pcm32(g_pcm_block, frames, AUDIO_I2S_WRITE_TIMEOUT_MS);
         if (ret != ESP_OK) {
             audio_task_reset_music_last_pcm();
             return ret;
@@ -1385,115 +1398,104 @@ static esp_err_t audio_task_fade_music_output_to_zero(uint32_t sample_rate_hz)
     return ESP_OK;
 }
 
-static constexpr uint8_t audio_volume_interp_half_db_steps(
-    uint8_t percent,
-    uint8_t p0,
-    uint8_t steps0,
-    uint8_t p1,
-    uint8_t steps1)
+static uint8_t audio_volume_percent_to_half_db_steps(uint8_t percent)
 {
-    const uint16_t span = static_cast<uint16_t>(p1 - p0);
-    if (span == 0U || percent <= p0) {
-        return steps0;
-    }
-    if (percent >= p1) {
-        return steps1;
-    }
-
-    const uint16_t offset = static_cast<uint16_t>(percent - p0);
-    const uint16_t delta = static_cast<uint16_t>(steps0 - steps1);
-    return static_cast<uint8_t>(
-        steps0 - ((offset * delta + span / 2U) / span));
+    return reference_dac::plan(percent).steps;
 }
-
-static constexpr uint8_t audio_volume_percent_to_half_db_steps(uint8_t percent)
-{
-    if (percent > 100U) {
-        percent = 100U;
-    }
-
-    // P1.5.3.2R.13：重新分配整个 0~100% 听感区间。
-    // 用户确认 -26dB 应落在约 30%；30% 以上不再把主要响度挤在最后 20%，
-    // 而是按约 3~4dB / 10% 的节奏平滑走到 100%=0dB。低音量区同时继续抬升。
-    //   0%=-100dB（近似静音，真正静音仍由独立 mute 控制）
-    //   1%=-54dB, 5%=-48dB, 10%=-42dB, 20%=-33dB, 30%=-26dB
-    //   40%=-22dB, 50%=-18dB, 60%=-14dB, 70%=-10dB
-    //   80%=-7dB, 90%=-4dB, 100%=0dB
-    if (percent == 0U) return 200U;
-    if (percent <= 1U) return 108U;
-    if (percent <= 5U) return audio_volume_interp_half_db_steps(percent, 1U, 108U, 5U, 96U);
-    if (percent <= 10U) return audio_volume_interp_half_db_steps(percent, 5U, 96U, 10U, 84U);
-    if (percent <= 20U) return audio_volume_interp_half_db_steps(percent, 10U, 84U, 20U, 66U);
-    if (percent <= 30U) return audio_volume_interp_half_db_steps(percent, 20U, 66U, 30U, 52U);
-    if (percent <= 40U) return audio_volume_interp_half_db_steps(percent, 30U, 52U, 40U, 44U);
-    if (percent <= 50U) return audio_volume_interp_half_db_steps(percent, 40U, 44U, 50U, 36U);
-    if (percent <= 60U) return audio_volume_interp_half_db_steps(percent, 50U, 36U, 60U, 28U);
-    if (percent <= 70U) return audio_volume_interp_half_db_steps(percent, 60U, 28U, 70U, 20U);
-    if (percent <= 80U) return audio_volume_interp_half_db_steps(percent, 70U, 20U, 80U, 14U);
-    if (percent <= 90U) return audio_volume_interp_half_db_steps(percent, 80U, 14U, 90U, 8U);
-    return audio_volume_interp_half_db_steps(percent, 90U, 8U, 100U, 0U);
-}
-
-static_assert(audio_volume_percent_to_half_db_steps(100U) == 0U, "100% 应保持 0dB 满幅");
-static_assert(audio_volume_percent_to_half_db_steps(90U) == 8U, "90% 应对应 -4dB");
-static_assert(audio_volume_percent_to_half_db_steps(80U) == 14U, "80% 应对应 -7dB");
-static_assert(audio_volume_percent_to_half_db_steps(70U) == 20U, "70% 应对应 -10dB");
-static_assert(audio_volume_percent_to_half_db_steps(50U) == 36U, "50% 应对应 -18dB");
-static_assert(audio_volume_percent_to_half_db_steps(30U) == 52U, "30% 应对应 -26dB");
-static_assert(audio_volume_percent_to_half_db_steps(20U) == 66U, "20% 应对应 -33dB");
-static_assert(audio_volume_percent_to_half_db_steps(0U) == 200U, "0% 应对应 -100dB 数字衰减");
 
 static bool audio_output_mode_valid(AudioOutputMode mode)
 {
-    return mode == AudioOutputMode::NormalHeadphones ||
-        mode == AudioOutputMode::HighImpedanceHeadphones ||
-        mode == AudioOutputMode::LineOut;
+    return static_cast<uint8_t>(mode) <= static_cast<uint8_t>(AudioOutputMode::LineDirect);
 }
 
 static Cs43131OutputProfile audio_output_mode_to_cs43131(AudioOutputMode mode)
 {
     switch (mode) {
-        case AudioOutputMode::HighImpedanceHeadphones:
-            return Cs43131OutputProfile::HighImpedance;
-        case AudioOutputMode::LineOut:
-            return Cs43131OutputProfile::LineOut;
-        case AudioOutputMode::NormalHeadphones:
-        default:
-            return Cs43131OutputProfile::NormalHeadphones;
+        case AudioOutputMode::MediumHeadphones: return Cs43131OutputProfile::MediumHeadphones;
+        case AudioOutputMode::HighImpedanceHeadphones: return Cs43131OutputProfile::HighImpedance;
+        case AudioOutputMode::LineDirect: return Cs43131OutputProfile::LineDirect;
+        case AudioOutputMode::LineOut: return Cs43131OutputProfile::LineOut;
+        default: return Cs43131OutputProfile::NormalHeadphones;
     }
 }
 
 static uint8_t audio_task_effective_volume_half_db_steps(bool nsf_mode)
 {
-    const uint8_t base_steps = audio_volume_percent_to_half_db_steps(g_task_volume_percent);
-    // 0% 保持原来的 -100dB 语义，不因为 NSF 补偿而抬高近似静音底。
-    if (!nsf_mode || g_task_volume_percent == 0U) return base_steps;
+    return reference_dac::plan(g_task_volume_percent,
+        nsf_mode ? g_nsf_gain_compensation_db : 0,
+        g_task_output_mode == AudioOutputMode::LineDirect).steps;
+}
 
-    const uint8_t compensation_steps = static_cast<uint8_t>(
-        (g_nsf_gain_compensation_db > 6U ? 6U : g_nsf_gain_compensation_db) * 2U);
-    return base_steps > compensation_steps
-        ? static_cast<uint8_t>(base_steps - compensation_steps)
-        : 0U;
+static esp_err_t reference_apply_step(uint8_t steps)
+{
+    if (!g_reference_valid || steps != g_reference_steps) {
+        const esp_err_t ret = cs43131_set_pcm_volume_attenuation(steps);
+        if (ret != ESP_OK) {
+            g_reference_valid = false;
+            (void)cs43131_set_pcm_mute(true);
+            return ret;
+        }
+        g_reference_steps = steps;
+        g_reference_valid = true;
+    }
+    return ESP_OK;
+}
+
+static esp_err_t reference_set_target(uint8_t percent, uint8_t compensation)
+{
+    const auto next = reference_dac::plan(percent, compensation,
+        g_task_output_mode == AudioOutputMode::LineDirect);
+    bool muted = true;
+    const esp_err_t read = cs43131_get_pcm_mute(&muted);
+    if (read != ESP_OK) return read;
+    // Start / profile changes are muted; settle to the final target before unmute.
+    const bool immediate = muted || !g_reference_valid || next.direct || next.silent;
+    const uint8_t steps = immediate ? next.steps :
+        reference_dac::next_step(g_reference_steps, next.steps);
+    const esp_err_t ret = reference_apply_step(steps);
+    if (ret != ESP_OK) return ret;
+    g_reference_plan = next;
+    g_reference_target_gain = reference_dac::residual(next, steps);
+    if (immediate) g_reference_gain = g_reference_target_gain;
+    return ESP_OK;
+}
+
+static esp_err_t reference_write_pcm32(const int32_t *pcm, size_t frames, uint32_t timeout)
+{
+    if (!g_reference_valid) return ESP_ERR_INVALID_STATE;
+    if (frames > AUDIO_STREAM_FRAMES) return ESP_ERR_INVALID_SIZE;
+    const uint8_t next = reference_dac::next_step(g_reference_steps, g_reference_plan.steps);
+    if (next != g_reference_steps) {
+        const esp_err_t ret = reference_apply_step(next);
+        if (ret != ESP_OK) return ret;
+        g_reference_target_gain = reference_dac::residual(g_reference_plan, next);
+    }
+    for (size_t i = 0; i < frames; ++i) {
+        g_reference_gain += 0.02f * (g_reference_target_gain - g_reference_gain);
+        const float gain = g_reference_plan.silent ? 0.f :
+            (g_reference_plan.direct ? 1.f : g_reference_gain);
+        g_reference_pcm_block[2 * i] = reference_dac::quantize_slot(pcm[2 * i], gain);
+        g_reference_pcm_block[2 * i + 1] = reference_dac::quantize_slot(pcm[2 * i + 1], gain);
+    }
+    return i2s_output_stream_write_pcm32(g_reference_pcm_block, frames, timeout);
 }
 
 static esp_err_t audio_task_apply_volume(bool nsf_mode)
 {
-    if (!g_pipeline_headphone_enabled) {
-        return ESP_OK;
-    }
-    return cs43131_set_pcm_volume_attenuation(
-        audio_task_effective_volume_half_db_steps(nsf_mode));
+    if (!g_pipeline_headphone_enabled) return ESP_OK;
+    return reference_set_target(g_task_volume_percent,
+        nsf_mode ? g_nsf_gain_compensation_db : 0);
 }
 
 static esp_err_t audio_task_apply_video_mp3_volume()
 {
     if (!g_pipeline_headphone_enabled) return ESP_OK;
-    uint8_t percent = 50U;
+    uint8_t percent = 35U;
     portENTER_CRITICAL(&g_video_mp3_volume_mux);
     percent = g_video_mp3_volume_percent;
     g_video_mp3_volume_pending = false;
     portEXIT_CRITICAL(&g_video_mp3_volume_mux);
-    return cs43131_set_pcm_volume_attenuation(audio_volume_percent_to_half_db_steps(percent));
+    return reference_set_target(percent, 0);
 }
 
 static esp_err_t audio_task_apply_user_volume()
@@ -1958,7 +1960,8 @@ static esp_err_t audio_task_start_output_hardware(
     }
 
     g_pipeline_headphone_enabled = true;
-    ret = cs43131_prepare_headphone_playback(audio_output_mode_to_cs43131(g_task_output_mode));
+    g_reference_valid = false;
+    ret = cs43131_prepare_headphone_playback(audio_output_mode_to_cs43131(g_task_output_mode), g_task_pcm_filter);
     if (ret != ESP_OK) {
         audio_task_shutdown_output_hardware(sample_rate_hz, label);
         return ret;
@@ -3227,7 +3230,7 @@ static void audio_task_service_pcm_playback()
             audio_task_fail_stream(ret, "首PCM解除静音");
             return;
         }
-        ret = i2s_output_stream_write_pcm32(g_pcm_block, frames, AUDIO_I2S_WRITE_TIMEOUT_MS);
+        ret = reference_write_pcm32(g_pcm_block, frames, AUDIO_I2S_WRITE_TIMEOUT_MS);
         if (ret != ESP_OK) {
             audio_task_fail_stream(ret, "I2S发送");
             return;
@@ -4145,7 +4148,7 @@ static void audio_task_service_video_mp3()
         return;
     }
     const int64_t i2s_write_started_us = esp_timer_get_time();
-    ret = i2s_output_stream_write_pcm32(g_pcm_block, frames, AUDIO_I2S_WRITE_TIMEOUT_MS);
+    ret = reference_write_pcm32(g_pcm_block, frames, AUDIO_I2S_WRITE_TIMEOUT_MS);
     const int64_t i2s_write_elapsed_signed = esp_timer_get_time() - i2s_write_started_us;
     const uint32_t i2s_write_elapsed_us = i2s_write_elapsed_signed > 0LL
         ? static_cast<uint32_t>(i2s_write_elapsed_signed) : 0U;
@@ -5733,7 +5736,7 @@ static void audio_task_service_nsf()
     audio_task_apply_pcm_fade_in(g_pcm_block, frames);
     ret = audio_task_unmute_when_pcm_ready();
     if (ret == ESP_OK) {
-        ret = i2s_output_stream_write_pcm32(g_pcm_block, frames, AUDIO_I2S_WRITE_TIMEOUT_MS);
+        ret = reference_write_pcm32(g_pcm_block, frames, AUDIO_I2S_WRITE_TIMEOUT_MS);
     }
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "NSF I2S发送失败：%s；后续保持静音", esp_err_to_name(ret));
@@ -6391,6 +6394,10 @@ static void audio_task_handle_set_volume(AudioRequest *request)
         return;
     }
     g_task_last_request_id = request->request_id;
+    if (g_task_output_mode == AudioOutputMode::LineDirect && !g_music_bt_only) {
+        audio_request_complete(request, false, ESP_ERR_INVALID_STATE);
+        return;
+    }
     const uint8_t previous = g_task_volume_percent;
     g_task_volume_percent = request->volume_percent > 100U ? 100U : request->volume_percent;
 
@@ -6435,6 +6442,7 @@ static void audio_task_handle_set_output_mode(AudioRequest *request)
     // 未开启耳放时只更新“下一次启动”使用的档位；不为设置动作额外启动音频硬件。
     if (!g_pipeline_headphone_enabled) {
         g_task_output_mode = request->output_mode;
+        audio_task_publish_snapshot();
         ESP_LOGI(TAG, "CS43131输出档已预设：mode=%u（当前耳放未开启）",
             static_cast<unsigned>(g_task_output_mode));
         audio_request_complete(request, true, ESP_OK);
@@ -6450,7 +6458,11 @@ static void audio_task_handle_set_output_mode(AudioRequest *request)
 
     // 运行期切档：先软静音并保持一段零PCM，让滤波器/耳放进入稳定静音状态。
     ret = cs43131_set_pcm_mute(true);
-    if (ret == ESP_OK && g_pipeline_i2s_started && i2s_output_is_started()) {
+    if (ret != ESP_OK) {
+        audio_request_complete(request, false, ret);
+        return;
+    }
+    if (g_pipeline_i2s_started && i2s_output_is_started()) {
         const size_t settle_frames = static_cast<size_t>(
             (static_cast<uint64_t>(g_task_sample_rate_hz > 0U ? g_task_sample_rate_hz : 48000U) *
                 AUDIO_PCM_MUTE_SETTLE_MS + 999ULL) / 1000ULL);
@@ -6473,13 +6485,17 @@ static void audio_task_handle_set_output_mode(AudioRequest *request)
 
     if (ret != ESP_OK) {
         // 切换失败时尽力恢复旧模拟档；恢复失败则保持静音，避免未知增益状态直接出声。
-        const esp_err_t rollback = cs43131_switch_headphone_output_profile(
+        esp_err_t rollback = cs43131_set_pcm_mute(true);
+        if (rollback == ESP_OK) rollback = cs43131_switch_headphone_output_profile(
             audio_output_mode_to_cs43131(previous_mode));
         if (rollback == ESP_OK) {
             g_task_output_mode = previous_mode;
-            (void)audio_task_apply_user_volume();
-            if (!was_muted) (void)cs43131_set_pcm_mute(false);
+            if (audio_task_apply_user_volume() == ESP_OK && !was_muted) {
+                (void)cs43131_set_pcm_mute(false);
+            }
         } else {
+            g_task_output_mode = previous_mode;
+            g_reference_valid = false;
             (void)cs43131_set_pcm_mute(true);
             ESP_LOGE(TAG, "CS43131输出档回滚失败：%s", esp_err_to_name(rollback));
         }
@@ -6488,8 +6504,53 @@ static void audio_task_handle_set_output_mode(AudioRequest *request)
         return;
     }
 
+    audio_task_publish_snapshot();
     ESP_LOGI(TAG, "CS43131输出档已切换：mode=%u", static_cast<unsigned>(g_task_output_mode));
     audio_request_complete(request, true, ESP_OK);
+}
+
+static void audio_task_handle_set_pcm_filter(AudioRequest *request)
+{
+    if (!request) return;
+    if (request->pcm_filter >= reference_dac::filter_count) {
+        audio_request_complete(request, false, ESP_ERR_INVALID_ARG);
+        return;
+    }
+    if (!g_pipeline_headphone_enabled) {
+        g_task_pcm_filter = request->pcm_filter;
+        audio_request_complete(request, true, ESP_OK);
+        return;
+    }
+    bool was_muted = true;
+    esp_err_t ret = cs43131_get_pcm_mute(&was_muted);
+    if (ret != ESP_OK) {
+        audio_request_complete(request, false, ret);
+        return;
+    }
+    ret = cs43131_set_pcm_mute(true);
+    if (ret == ESP_OK && g_pipeline_i2s_started && i2s_output_is_started()) {
+        const size_t settle = (static_cast<uint64_t>(g_task_sample_rate_hz ? g_task_sample_rate_hz : 48000U)
+            * AUDIO_PCM_MUTE_SETTLE_MS + 999ULL) / 1000ULL;
+        ret = i2s_output_stream_write_silence(settle, AUDIO_I2S_WRITE_TIMEOUT_MS);
+    }
+    if (ret == ESP_OK) ret = cs43131_set_pcm_filter(request->pcm_filter);
+    if (ret == ESP_OK && g_pipeline_i2s_started && i2s_output_is_started()) {
+        ret = i2s_output_stream_write_silence(AUDIO_STREAM_FRAMES * 2U, AUDIO_I2S_WRITE_TIMEOUT_MS);
+    }
+    if (ret == ESP_OK && !was_muted) ret = cs43131_set_pcm_mute(false);
+    if (ret == ESP_OK) {
+        g_task_pcm_filter = request->pcm_filter;
+    } else {
+        // Never rewrite a filter with an uncertain mute state.
+        esp_err_t rollback = cs43131_set_pcm_mute(true);
+        if (rollback == ESP_OK) rollback = cs43131_set_pcm_filter(g_task_pcm_filter);
+        if (rollback == ESP_OK && !was_muted) rollback = cs43131_set_pcm_mute(false);
+        if (rollback != ESP_OK) {
+            g_reference_valid = false;
+            (void)cs43131_set_pcm_mute(true);
+        }
+    }
+    audio_request_complete(request, ret == ESP_OK, ret);
 }
 
 static void audio_task_handle_set_mute(AudioRequest *request)
@@ -6639,8 +6700,7 @@ static void audio_task_service_bluetooth_sink()
     }
     audio_task_apply_pcm_fade_in(g_pcm_block, frames);
     esp_err_t ret = audio_task_unmute_when_pcm_ready();
-    if (ret == ESP_OK) ret = i2s_output_stream_write_pcm32(
-        g_pcm_block, frames, AUDIO_I2S_WRITE_TIMEOUT_MS);
+    if (ret == ESP_OK) ret = reference_write_pcm32(g_pcm_block, frames, AUDIO_I2S_WRITE_TIMEOUT_MS);
     if (ret == ESP_OK) {
         // Publish the ACTUAL decoded phone PCM only after successful I2S
         // submission, using the existing non-blocking 256-point FFT path.
@@ -6686,6 +6746,9 @@ static void audio_task_process_request(AudioRequest *request)
             break;
         case AudioCommandType::SetOutputMode:
             audio_task_handle_set_output_mode(request);
+            break;
+        case AudioCommandType::SetPcmFilter:
+            audio_task_handle_set_pcm_filter(request);
             break;
         case AudioCommandType::SetMute:
             audio_task_handle_set_mute(request);
@@ -7488,6 +7551,15 @@ bool audio_service_set_output_mode(AudioOutputMode mode, bool wait)
     return audio_service_submit(request, wait);
 }
 
+bool audio_service_set_pcm_filter(uint8_t filter, bool wait)
+{
+    if (filter >= reference_dac::filter_count) return false;
+    AudioRequest *request = audio_request_create(AudioCommandType::SetPcmFilter, wait);
+    if (!request) return false;
+    request->pcm_filter = filter;
+    return audio_service_submit(request, wait);
+}
+
 bool audio_service_set_mute(bool mute, bool wait)
 {
     AudioRequest *request = audio_request_create(AudioCommandType::SetMute, wait);
@@ -7560,6 +7632,8 @@ bool audio_service_video_mp3_stop(bool wait)
 
 bool audio_service_video_mp3_set_volume(uint8_t percent)
 {
+    AudioStateSnapshot snapshot = {};
+    if (audio_service_get_snapshot(&snapshot) && snapshot.wired_line_direct) return false;
     if (percent > 100U) percent = 100U;
     portENTER_CRITICAL(&g_video_mp3_volume_mux);
     g_video_mp3_volume_percent = percent;

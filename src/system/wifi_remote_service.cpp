@@ -262,6 +262,10 @@ static bool status_semantic_changed(const uint8_t *current, const uint8_t *last)
 static AudioOutputMode audio_mode_from_device(DeviceAudioOutputMode mode)
 {
     switch (mode) {
+        case DeviceAudioOutputMode::MediumHeadphones:
+            return AudioOutputMode::MediumHeadphones;
+        case DeviceAudioOutputMode::LineDirect:
+            return AudioOutputMode::LineDirect;
         case DeviceAudioOutputMode::HighImpedanceHeadphones:
             return AudioOutputMode::HighImpedanceHeadphones;
         case DeviceAudioOutputMode::LineOut:
@@ -284,7 +288,7 @@ static bool remote_set_brightness(uint8_t level)
 // 远程设置音频输出模式：先切硬件，成功后持久化；持久化失败回滚硬件，保证三者一致。
 static bool remote_set_audio_output_mode(uint8_t raw)
 {
-    if (raw > static_cast<uint8_t>(DeviceAudioOutputMode::HighImpedanceHeadphones)) return false;
+    if (raw > static_cast<uint8_t>(DeviceAudioOutputMode::MediumHeadphones)) return false;
     const DeviceAudioOutputMode requested = static_cast<DeviceAudioOutputMode>(raw);
     DeviceSettingsSnapshot before = {};
     (void)device_settings_get_snapshot(&before);

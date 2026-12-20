@@ -10,6 +10,8 @@ enum class AudioOutputMode : uint8_t {
     NormalHeadphones = 0,
     HighImpedanceHeadphones,
     LineOut,
+    MediumHeadphones,
+    LineDirect,
 };
 
 // 蓝牙接收模式：手机 A2DP PCM -> PSRAM Ring -> AudioTask -> CS43131/I2S。
@@ -251,6 +253,7 @@ bool audio_service_set_volume(uint8_t percent, bool wait = false);
 // 设置 CS43131 模拟输出档。若当前正在输出，AudioTask 会软静音后执行 pop-free 安全切档；
 // 若当前未播放，仅更新下一次输出使用的档位。
 bool audio_service_set_output_mode(AudioOutputMode mode, bool wait = true);
+bool audio_service_set_pcm_filter(uint8_t filter, bool wait = true);
 bool audio_service_set_mute(bool mute, bool wait = false);
 
 // 当前播放世代。播放新曲或停止时递增，用于后续取消过期异步操作。

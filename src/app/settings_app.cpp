@@ -143,6 +143,8 @@ static SettingsPage g_page = SettingsPage::Main;
 static lv_obj_t *g_detail_values[16] = {};
 static SettingsPage g_pending_page = SettingsPage::Main;
 static bool g_audio_mode_switching = false;
+static bool g_direct_armed = false;
+static uint32_t g_direct_arm_tick = 0;
 static lv_obj_t *g_brightness_card = nullptr;
 static lv_obj_t *g_brightness_value = nullptr;
 static bool g_brightness_adjust_armed = false;
@@ -274,6 +276,7 @@ static SettingsPage parent_page(SettingsPage page)
 static void clear_detail_value_refs()
 {
     for (lv_obj_t *&label : g_detail_values) label = nullptr;
+    g_direct_armed = false;
     g_detail_host = nullptr;
     g_brightness_card = nullptr;
     g_brightness_value = nullptr;
@@ -373,7 +376,7 @@ static uint16_t detail_row_count_for_page(SettingsPage page)
         case SettingsPage::Applications: return 5U;
         case SettingsPage::MusicPlayer: return 5U;
         case SettingsPage::ElectronicFlow: return 1U;
-        case SettingsPage::System: return 7U;
+        case SettingsPage::System: return 9U;
         case SettingsPage::About: return 6U;
         case SettingsPage::Main:
         default:
@@ -859,6 +862,10 @@ static void add_clickable_detail_row(
 static AudioOutputMode audio_mode_from_setting(DeviceAudioOutputMode mode)
 {
     switch (mode) {
+        case DeviceAudioOutputMode::MediumHeadphones:
+            return AudioOutputMode::MediumHeadphones;
+        case DeviceAudioOutputMode::LineDirect:
+            return AudioOutputMode::LineDirect;
         case DeviceAudioOutputMode::HighImpedanceHeadphones:
             return AudioOutputMode::HighImpedanceHeadphones;
         case DeviceAudioOutputMode::LineOut:
@@ -869,13 +876,10 @@ static AudioOutputMode audio_mode_from_setting(DeviceAudioOutputMode mode)
     }
 }
 
-static void sound_mode_click_cb(lv_event_t *event)
+static void apply_sound_mode(DeviceAudioOutputMode requested)
 {
-    if (!click_is_valid(event) || g_audio_mode_switching) return;
-    const uintptr_t raw = reinterpret_cast<uintptr_t>(lv_event_get_user_data(event));
-    if (raw > static_cast<uintptr_t>(DeviceAudioOutputMode::HighImpedanceHeadphones)) return;
-
-    const DeviceAudioOutputMode requested = static_cast<DeviceAudioOutputMode>(raw);
+    if (g_audio_mode_switching) return;
+    g_direct_armed = false;
     DeviceSettingsSnapshot before = {};
     (void)device_settings_get_snapshot(&before);
     if (before.audio_output_mode == requested) return;
@@ -903,11 +907,60 @@ static void sound_mode_click_cb(lv_event_t *event)
     lv_async_call(show_page_async, nullptr);
 }
 
+static void sound_mode_click_cb(lv_event_t *event)
+{
+    if (!click_is_valid(event) || g_audio_mode_switching) return;
+    const uintptr_t raw = reinterpret_cast<uintptr_t>(lv_event_get_user_data(event));
+    if (raw > static_cast<uintptr_t>(DeviceAudioOutputMode::MediumHeadphones)) return;
+    apply_sound_mode(static_cast<DeviceAudioOutputMode>(raw));
+}
+
+static void filter_click_cb(lv_event_t *event)
+{
+    if (!click_is_valid(event) || g_audio_mode_switching) return;
+    DeviceSettingsSnapshot before = {};
+    if (!device_settings_get_snapshot(&before)) return;
+    const uint8_t next = (before.pcm_filter + 1U) % 5U;
+    g_audio_mode_switching = true;
+    if (audio_service_set_pcm_filter(next, true)) {
+        if (device_settings_set_pcm_filter(next) != ESP_OK) {
+            (void)audio_service_set_pcm_filter(before.pcm_filter, true);
+        }
+    }
+    g_audio_mode_switching = false;
+    g_pending_page = SettingsPage::System;
+    lv_async_call(show_page_async, nullptr);
+}
+
+static void line_direct_click_cb(lv_event_t *event)
+{
+    if (!click_is_valid(event) || g_audio_mode_switching) return;
+    DeviceSettingsSnapshot before = {};
+    if (!device_settings_get_snapshot(&before)) return;
+    if (before.audio_output_mode == DeviceAudioOutputMode::LineDirect) {
+        apply_sound_mode(DeviceAudioOutputMode::LineOut);
+        return;
+    }
+    if (before.audio_output_mode != DeviceAudioOutputMode::LineOut) return;
+    const uint32_t now = lv_tick_get();
+    if (!g_direct_armed || now - g_direct_arm_tick > 5000U) {
+        g_direct_armed = true;
+        g_direct_arm_tick = now;
+        if (g_detail_values[8]) lv_label_set_text(g_detail_values[8], "再确认满幅!");
+        return;
+    }
+    apply_sound_mode(DeviceAudioOutputMode::LineDirect);
+}
+
 static DeviceAudioOutputMode next_audio_output_mode(DeviceAudioOutputMode current)
 {
     switch (current) {
         case DeviceAudioOutputMode::NormalHeadphones:
+            return DeviceAudioOutputMode::MediumHeadphones;
+        case DeviceAudioOutputMode::MediumHeadphones:
             return DeviceAudioOutputMode::HighImpedanceHeadphones;
+        case DeviceAudioOutputMode::LineDirect:
+            return DeviceAudioOutputMode::LineOut;
         case DeviceAudioOutputMode::HighImpedanceHeadphones:
             return DeviceAudioOutputMode::LineOut;
         case DeviceAudioOutputMode::LineOut:
@@ -2920,6 +2973,12 @@ static void create_system_page(const DeviceSettingsSnapshot &settings)
         font_name,
         SettingsDetailIcon::UiFont,
         ui_font_click_cb);
+    add_clickable_detail_row(7, "PCM滤波", device_settings_pcm_filter_name(settings.pcm_filter),
+        SettingsDetailIcon::AudioOutput, filter_click_cb);
+    add_clickable_detail_row(8, "直通(仅线路)",
+        settings.audio_output_mode == DeviceAudioOutputMode::LineDirect ? "退出0dB" :
+        settings.audio_output_mode == DeviceAudioOutputMode::LineOut ? "确认开启" : "先选线路可调",
+        SettingsDetailIcon::AudioOutput, line_direct_click_cb);
 }
 
 static void create_about_page()

@@ -7,7 +7,9 @@
 enum class Cs43131OutputProfile : uint8_t {
     NormalHeadphones = 0,   // 0.5 Vrms, HV_EN=0
     HighImpedance = 1,     // 1.41 Vrms, HV_EN=0；覆盖完整耳机负载范围
-    LineOut = 2,           // 2.0 Vrms, HV_EN=1；仅用于高阻线路负载
+    LineOut = 2,           // 1.73 Vrms, HV_EN=1；仅用于高阻线路负载
+    MediumHeadphones = 3,  // 1.0 Vrms
+    LineDirect = 4,        // Same analog range as LineOut; fixed digital 0dB
 };
 
 // 初始化 CS43131 控制口并验证芯片身份；初始化完成后保持音频模块安全掉电。
@@ -27,10 +29,12 @@ esp_err_t cs43131_enable_asp_input();
 // 读取 ASP 中断状态 2，用于检查 LRCK early/late/no-LRCK 等错误。
 esp_err_t cs43131_read_asp_status(uint8_t *status);
 
-// 配置 PCM 路径、指定模拟满量程和默认 -20dB 数字音量，
+// 配置 PCM 路径、指定模拟满量程、滤波和初始 0dB 数字音量，
 // 按数据手册 pop-free 序列开启耳放；返回时 PCM 仍保持静音。
 // profile 只会在 PDN_HP=1 时写入 OUT_FS / HV_EN / +1dB_EN。
-esp_err_t cs43131_prepare_headphone_playback(Cs43131OutputProfile profile);
+esp_err_t cs43131_prepare_headphone_playback(Cs43131OutputProfile profile, uint8_t filter = 0);
+// Caller must mute and settle PCM before changing the filter.
+esp_err_t cs43131_set_pcm_filter(uint8_t filter);
 
 // 运行期安全切换模拟输出档：函数只负责 PDN_HP -> 改档 -> pop-free 上电，ASP/I2S 保持运行。
 // 调用者必须先软静音并保持零 PCM；返回后仍保持调用前设置的 PCM mute 状态。

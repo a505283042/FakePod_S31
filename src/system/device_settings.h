@@ -34,6 +34,8 @@ enum class DeviceAudioOutputMode : uint8_t {
     NormalHeadphones = 0,
     LineOut,
     HighImpedanceHeadphones,
+    MediumHeadphones,
+    LineDirect,
 };
 
 enum class DeviceAuxKeyMode : uint8_t {
@@ -89,6 +91,7 @@ struct DeviceSettingsSnapshot {
     DeviceBluetoothSinkCodec bluetooth_sink_codec = DeviceBluetoothSinkCodec::SbcOnly;
     bool wifi_enabled = false;
     DeviceAudioOutputMode audio_output_mode = DeviceAudioOutputMode::NormalHeadphones;
+    uint8_t pcm_filter = 0;
     uint8_t brightness_level = 60U;          // CO5300 正常显示亮度 5~100%；0 保留给熄屏。
     DeviceAuxKeyMode aux_key_mode = DeviceAuxKeyMode::Volume;
     uint16_t auto_screen_off_seconds = 0U;   // 0=永不。
@@ -126,6 +129,8 @@ const char *device_settings_bluetooth_sink_codec_name(DeviceBluetoothSinkCodec c
 // 原子保存互斥无线意图：允许 BLE/Wi-Fi 都关闭，但不允许同时开启。
 esp_err_t device_settings_set_wireless_enabled(bool ble_enabled, bool wifi_enabled);
 esp_err_t device_settings_set_audio_output_mode(DeviceAudioOutputMode mode);
+esp_err_t device_settings_set_pcm_filter(uint8_t filter);
+const char *device_settings_pcm_filter_name(uint8_t filter);
 esp_err_t device_settings_set_brightness_level(uint8_t level);
 esp_err_t device_settings_set_aux_key_mode(DeviceAuxKeyMode mode);
 esp_err_t device_settings_set_auto_screen_off_seconds(uint16_t seconds);
