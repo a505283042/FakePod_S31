@@ -364,6 +364,9 @@ esp_err_t device_settings_init()
     if (nvs_get_u8(handle, "nsfgain", &u8) == ESP_OK && nsf_gain_compensation_valid(u8)) {
         g_settings.nsf_gain_compensation_db = u8;
     }
+    if (nvs_get_u8(handle, "lyrmode", &u8) == ESP_OK && u8 <= DEVICE_LYRICS_MODE_MAX) {
+        g_settings.lyrics_mode = u8;
+    }
     if (nvs_get_u8(handle, "memvol", &u8) == ESP_OK && u8 <= 1U) {
         g_settings.remember_volume = u8 != 0U;
     }
@@ -828,6 +831,21 @@ esp_err_t device_settings_set_player_controls_auto_hide_enabled(bool enabled)
     return ret;
 }
 
+uint8_t device_settings_lyrics_mode()
+{
+    return g_settings.ready ? g_settings.lyrics_mode : 0U;
+}
+
+esp_err_t device_settings_set_lyrics_mode(uint8_t mode)
+{
+    if (mode > DEVICE_LYRICS_MODE_MAX) return ESP_ERR_INVALID_ARG;
+    if (g_settings.lyrics_mode == mode) return ESP_OK;
+    const esp_err_t ret = commit_u8("lyrmode", mode);
+    if (ret == ESP_OK) g_settings.lyrics_mode = mode;
+    log_commit_failure("lyrmode", ret);
+    return ret;
+}
+
 esp_err_t device_settings_set_nsf_gain_compensation_db(uint8_t db)
 {
     if (!nsf_gain_compensation_valid(db)) return ESP_ERR_INVALID_ARG;
@@ -984,3 +1002,4 @@ const char *device_settings_music_library_source_name(DeviceMusicLibrarySource s
         default: return "未知";
     }
 }
+

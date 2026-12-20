@@ -773,7 +773,8 @@ static void cassette_view_update_mini_lyrics()
             ? audio.position_ms : 0U;
 
     LyricsWindowSnapshot window = {};
-    if (!lyrics_service_get_window(track, position_ms, &window)) {
+    LyricsWindowExtras extras = {};
+    if (!lyrics_service_get_window(track, position_ms, &window, LYRICS_USE_DISPLAY_MODE, &extras)) {
         return;
     }
 
@@ -832,10 +833,14 @@ static void cassette_view_update_mini_lyrics()
         formatted_current,
         sizeof(formatted_current));
 
+    const bool combined = window.effective_mode == LyricsDisplayMode::All ||
+        window.effective_mode == LyricsDisplayMode::OriginalTranslation ||
+        window.effective_mode == LyricsDisplayMode::OriginalRomanization;
     cassette_view_set_text_if_changed(g_current_lyric_label, formatted_current);
     cassette_view_set_text_if_changed(
         g_next_lyric_label,
-        !current_two_lines && next.valid ? next.text : "");
+        !current_two_lines && extras.count ? extras.text[0] :
+        !current_two_lines && next.valid && !combined ? next.text : "");
 }
 
 static void cassette_view_release_pending_cover()
@@ -4295,3 +4300,4 @@ bool cassette_view_is_active()
 {
     return g_active;
 }
+

@@ -1,12 +1,14 @@
 #include "lyrics_service.h"
 
 #include <algorithm>
+#include <new>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 
 #include "esp_heap_caps.h"
+#include "device_settings.h"
 #include "esp_log.h"
 #include "app_diag_config.h"
 #include "freertos/FreeRTOS.h"
@@ -67,6 +69,8 @@ struct LyricsLineRow
     uint32_t duration_ms = LYRICS_UNKNOWN_END;
 };
 
+enum class LyricsRole : uint8_t { Original, Translation, Romanization, Unknown };
+
 struct LyricsDocument
 {
     uint32_t catalog_generation = 0;
@@ -81,6 +85,14 @@ struct LyricsDocument
     int32_t offset_ms = 0;
     char *text_pool = nullptr;
     uint32_t text_pool_size = 0;
+    LyricsDocument *translation = nullptr;
+    LyricsDocument *romanization = nullptr;
+    LyricsRole layout[3] = {};
+    uint8_t layout_count = 0;
+    uint8_t widest_group = 1;
+    bool lddc_export = false;
+    bool typed_groups = false;
+    bool untyped_groups = false;
 };
 
 static QueueHandle_t g_queue = nullptr;
@@ -98,6 +110,9 @@ static uint32_t g_loading_generation = 0U;
 static uint32_t g_loading_track = UINT32_MAX;
 static bool g_loading_is_nas = false;
 static LyricsDocument g_document = {};
+static LyricsDisplayMode g_display_mode = LyricsDisplayMode::Original;
+static_assert(static_cast<uint8_t>(LyricsDisplayMode::Count)-1U == DEVICE_LYRICS_MODE_MAX,
+              "Persisted lyrics mode values must remain stable");
 
 
 static void *lyrics_psram_alloc(size_t bytes)
@@ -114,6 +129,14 @@ static void lyrics_document_release(LyricsDocument *doc)
 {
     if (doc == nullptr) {
         return;
+    }
+    if (doc->translation) {
+        lyrics_document_release(doc->translation);
+        heap_caps_free(doc->translation);
+    }
+    if (doc->romanization) {
+        lyrics_document_release(doc->romanization);
+        heap_caps_free(doc->romanization);
     }
     heap_caps_free(doc->lines);
     heap_caps_free(doc->groups);
@@ -148,7 +171,7 @@ static void lyrics_publish_state(
         return;
     }
 
-    if (request.request_id != g_latest_request_id) {
+    if (g_storage_handoff || request.request_id != g_latest_request_id) {
         xSemaphoreGive(g_mutex);
         if (document != nullptr) {
             lyrics_document_release(document);
@@ -911,15 +934,54 @@ static esp_err_t lyrics_append_timed_body(const LyricsLineHeader &h, const char 
     return ESP_OK;
 }
 
+// Optional FakePod layout declaration: [fakepod:roma,orig,ts] etc.
+// It is deliberately independent of lyric language/script heuristics.
+static void lyrics_read_layout_tag(const char *p, const char *end, LyricsDocument *doc)
+{
+    static constexpr char kLddc[] = "[tool:LDDC";
+    static constexpr char kLayout[] = "[fakepod:";
+    const size_t size = static_cast<size_t>(end - p);
+    if (size > sizeof(kLddc) - 1U && !memcmp(p, kLddc, sizeof(kLddc) - 1U) &&
+        (p[sizeof(kLddc)-1U] == ' ' || p[sizeof(kLddc)-1U] == ']')) {
+        doc->lddc_export = true;
+    }
+    if (size <= sizeof(kLayout) || memcmp(p, kLayout, sizeof(kLayout)-1U) || end[-1] != ']') return;
+    p += sizeof(kLayout) - 1U;
+    --end;
+    LyricsRole roles[3] = {};
+    uint8_t count = 0, seen = 0;
+    while (p < end && count < 3U) {
+        const char *comma = static_cast<const char *>(memchr(p, ',', end - p));
+        const char *last = comma ? comma : end;
+        const size_t len = static_cast<size_t>(last-p);
+        LyricsRole role = LyricsRole::Unknown;
+        if (len == 4 && !memcmp(p, "orig", 4)) role = LyricsRole::Original;
+        else if (len == 2 && !memcmp(p, "ts", 2)) role = LyricsRole::Translation;
+        else if (len == 4 && !memcmp(p, "roma", 4)) role = LyricsRole::Romanization;
+        else return;
+        const uint8_t bit = 1U << static_cast<uint8_t>(role);
+        if (seen & bit) return;
+        seen |= bit;
+        roles[count++] = role;
+        p = comma ? comma + 1 : end;
+        if (comma && p == end) return;
+    }
+    if (p != end || !(seen & 1U) || count < 2U) return;
+    memcpy(doc->layout, roles, count * sizeof(LyricsRole));
+    doc->layout_count = count;
+}
+
 static esp_err_t lyrics_parse_utf8_lrc(const char *data, size_t size, LyricsDocument *out)
 {
     if (!data || !size || !out) return ESP_ERR_INVALID_ARG;
     if (size > 3U * LYRICS_FILE_MAX_BYTES) return ESP_ERR_INVALID_SIZE;
     int32_t offset = 0;
+    LyricsDocument doc = {};
     size_t row_capacity = 0, word_capacity = 0;
     const char *end = data + size;
     for (const char *p = data; p < end;) {
         const char *line_end = lyrics_line_end(p, end);
+        lyrics_read_layout_tag(p, line_end, &doc);
         const auto h = lyrics_read_header(p, line_end, &offset);
         row_capacity += h.count;
         if (row_capacity > LYRICS_MAX_ROWS) return ESP_ERR_INVALID_SIZE;
@@ -936,7 +998,6 @@ static esp_err_t lyrics_parse_utf8_lrc(const char *data, size_t size, LyricsDocu
         p = lyrics_next_line(line_end, end);
     }
     if (!row_capacity) return ESP_ERR_NOT_FOUND;
-    LyricsDocument doc = {};
     doc.offset_ms = offset;
     doc.lines = static_cast<LyricsLineRow *>(lyrics_psram_alloc(row_capacity * sizeof(LyricsLineRow)));
     doc.text_pool = static_cast<char *>(lyrics_psram_alloc(size + 4U));
@@ -1024,6 +1085,51 @@ static esp_err_t lyrics_parse_utf8_lrc(const char *data, size_t size, LyricsDocu
     }
     doc.line_count = groups;
     doc.row_count = row_used;
+    // A 3-line LDDC export normally uses roma/orig/ts, but customized or
+    // partial exports are ambiguous. Explicit FakePod metadata overrides it.
+    for (uint32_t gi = 0; gi < groups; ++gi) {
+        const uint32_t first = doc.groups ? doc.groups[gi] : gi;
+        const uint32_t next = gi + 1U == groups ? row_used :
+            (doc.groups ? doc.groups[gi+1U] : gi+1U);
+        doc.widest_group = std::max<uint8_t>(doc.widest_group, static_cast<uint8_t>(next-first));
+    }
+    if (!doc.layout_count && doc.lddc_export && doc.widest_group == 3U) {
+        doc.layout[0] = LyricsRole::Romanization;
+        doc.layout[1] = LyricsRole::Original;
+        doc.layout[2] = LyricsRole::Translation;
+        doc.layout_count = 3U;
+    }
+    if (!doc.layout_count && doc.lddc_export && doc.widest_group == 2U) {
+        // Default LDDC orig/translation export: original can have many word
+        // cues while the translation is a single timed sentence. Only use
+        // this layout when all *informative* pairs agree; otherwise retain
+        // neutral alternatives. Explicit layout tags are preferred.
+        bool evidence = false, conflict = false;
+        for (uint32_t gi = 0; gi < groups; ++gi) {
+            const uint32_t first = doc.groups ? doc.groups[gi] : gi;
+            const uint32_t next = gi + 1U == groups ? row_used :
+                (doc.groups ? doc.groups[gi+1U] : gi+1U);
+            if (next-first != 2U) continue;
+            const auto a = doc.lines[first].word_count;
+            const auto b = doc.lines[first+1U].word_count;
+            if (a > 1U && b <= 1U) evidence = true;
+            else if (b > 1U) conflict = true;
+        }
+        if (evidence && !conflict) {
+            doc.layout[0] = LyricsRole::Original;
+            doc.layout[1] = LyricsRole::Translation;
+            doc.layout_count = 2U;
+        }
+    }
+    for (uint32_t gi = 0; gi < groups; ++gi) {
+        const uint32_t first = doc.groups ? doc.groups[gi] : gi;
+        const uint32_t next = gi + 1U == groups ? row_used :
+            (doc.groups ? doc.groups[gi+1U] : gi+1U);
+        if (next-first > 1U) {
+            if (next-first == doc.layout_count) doc.typed_groups = true;
+            else doc.untyped_groups = true;
+        }
+    }
     doc.word_count = word_used;
     doc.text_pool_size = text_used;
     if (!word_used) { heap_caps_free(doc.words); doc.words = nullptr; }
@@ -1039,6 +1145,131 @@ static uint32_t lyrics_group_first(const LyricsDocument &doc, uint32_t index)
 static const LyricsLineRow &lyrics_group_row(const LyricsDocument &doc, uint32_t index)
 {
     return doc.lines[lyrics_group_first(doc, index)];
+}
+
+static uint32_t lyrics_group_variants(const LyricsDocument &doc, uint32_t group)
+{
+    const uint32_t first = lyrics_group_first(doc, group);
+    const uint32_t end = group + 1U < doc.line_count
+        ? lyrics_group_first(doc, group+1U) : doc.row_count;
+    return end - first;
+}
+
+static const LyricsLineRow *lyrics_role_row(const LyricsDocument &doc, uint32_t group,
+                                            LyricsRole role)
+{
+    const uint32_t first = lyrics_group_first(doc, group);
+    const uint32_t count = lyrics_group_variants(doc, group);
+    if (count > 1U && count == doc.layout_count) {
+        for (uint32_t i = 0; i < count; ++i)
+            if (doc.layout[i] == role) return &doc.lines[first+i];
+    }
+    // Single-line / ambiguous groups keep original file order. Never assign an
+    // uncertain second line to a semantic role.
+    if (role == LyricsRole::Original) return &doc.lines[first];
+    return nullptr;
+}
+
+static const LyricsLineRow &lyrics_alternate_row(const LyricsDocument &doc, uint32_t group,
+                                                 uint8_t alternate)
+{
+    const LyricsLineRow *primary = lyrics_role_row(doc, group, LyricsRole::Original);
+    const uint32_t first = lyrics_group_first(doc, group);
+    const uint32_t count = lyrics_group_variants(doc, group);
+    if (alternate) {
+        for (uint32_t i = 0; i < count; ++i) {
+            const auto *row = &doc.lines[first+i];
+            if (row != primary && --alternate == 0U) return *row;
+        }
+    }
+    return *primary;
+}
+
+static uint16_t lyrics_available_modes(const LyricsDocument &doc)
+{
+    bool translation = doc.translation != nullptr;
+    bool roma = doc.romanization != nullptr;
+    if (doc.typed_groups) {
+        for (uint8_t i = 0; i < doc.layout_count; ++i) {
+            translation |= doc.layout[i] == LyricsRole::Translation;
+            roma |= doc.layout[i] == LyricsRole::Romanization;
+        }
+    }
+    uint16_t mask = lyrics_mode_bit(LyricsDisplayMode::Original);
+    if (translation) mask |= lyrics_mode_bit(LyricsDisplayMode::Translation) |
+        lyrics_mode_bit(LyricsDisplayMode::OriginalTranslation);
+    if (roma) mask |= lyrics_mode_bit(LyricsDisplayMode::Romanization) |
+        lyrics_mode_bit(LyricsDisplayMode::OriginalRomanization);
+    if (translation && roma) mask |= lyrics_mode_bit(LyricsDisplayMode::All);
+    if (doc.untyped_groups) {
+        mask |= lyrics_mode_bit(LyricsDisplayMode::Alternate1);
+        if (doc.widest_group > 2U) mask |= lyrics_mode_bit(LyricsDisplayMode::Alternate2);
+    }
+    return mask;
+}
+
+static LyricsDisplayMode lyrics_effective_mode(const LyricsDocument &doc, LyricsDisplayMode wanted)
+{
+    const uint16_t mask = lyrics_available_modes(doc);
+    if (mask & lyrics_mode_bit(wanted)) return wanted;
+    // Preserve preference while a song lacks some or all of its language tracks.
+    if (wanted == LyricsDisplayMode::All) {
+        if (mask & lyrics_mode_bit(LyricsDisplayMode::OriginalTranslation))
+            return LyricsDisplayMode::OriginalTranslation;
+        if (mask & lyrics_mode_bit(LyricsDisplayMode::OriginalRomanization))
+            return LyricsDisplayMode::OriginalRomanization;
+    }
+    return LyricsDisplayMode::Original;
+}
+
+static uint32_t lyrics_group_at(const LyricsDocument &doc, uint64_t time)
+{
+    uint32_t low = 0U, high = doc.line_count;
+    while (low < high) {
+        const uint32_t mid = low + (high-low)/2U;
+        if (lyrics_group_row(doc, mid).time_ms <= time) low = mid + 1U;
+        else high = mid;
+    }
+    return low ? low-1U : UINT32_MAX;
+}
+
+// For combined display a translated line must belong to this original line,
+// not merely be the last active sentence. Prefer closest starts within 500 ms
+// and disallow reusing a sidecar sentence for the neighboring original line.
+static uint32_t lyrics_nearest_group(const LyricsDocument &doc, uint32_t time)
+{
+    if (!doc.line_count) return UINT32_MAX;
+    uint32_t before = lyrics_group_at(doc, time);
+    if (before == UINT32_MAX) return 0U;
+    if (before + 1U == doc.line_count) return before;
+    const uint32_t bt = lyrics_group_row(doc,before).time_ms;
+    const uint32_t at = lyrics_group_row(doc,before+1U).time_ms;
+    return time-bt <= at-time ? before : before+1U;
+}
+
+static const LyricsLineRow *lyrics_matching_sidecar(const LyricsDocument &primary,
+        uint32_t group, const LyricsDocument &sidecar)
+{
+    const uint32_t time = lyrics_group_row(primary,group).time_ms;
+    const uint32_t index = lyrics_nearest_group(sidecar,time);
+    if (index == UINT32_MAX) return nullptr;
+    const uint32_t candidate = lyrics_group_row(sidecar,index).time_ms;
+    const uint32_t diff = candidate > time ? candidate-time : time-candidate;
+    if (diff > 500U || lyrics_nearest_group(primary,candidate) != group) return nullptr;
+    return lyrics_role_row(sidecar,index,LyricsRole::Original);
+}
+
+static const LyricsLineRow *lyrics_language_row(const LyricsDocument &primary, uint32_t group,
+                                                 LyricsRole role, const LyricsDocument **owner)
+{
+    const LyricsDocument *sidecar = role == LyricsRole::Translation ? primary.translation :
+        role == LyricsRole::Romanization ? primary.romanization : nullptr;
+    if (sidecar) {
+        const auto *row = lyrics_matching_sidecar(primary,group,*sidecar);
+        if (row) { *owner = sidecar; return row; }
+    }
+    *owner = &primary;
+    return lyrics_role_row(primary,group,role);
 }
 
 static void lyrics_copy_utf8(char *dest, size_t capacity, const char *src)
@@ -1150,6 +1381,132 @@ static const char *lyrics_document_text(const LyricsDocument &document, uint32_t
     return document.text_pool + offset;
 }
 
+static void lyrics_build_window(const LyricsDocument &primary, uint64_t position_ms,
+        LyricsDisplayMode wanted, uint8_t variant, LyricsWindowSnapshot *out,
+        LyricsWindowExtras *extras)
+{
+    out->available_modes = lyrics_available_modes(primary);
+    const auto mode = variant == LYRICS_USE_DISPLAY_MODE ? lyrics_effective_mode(primary,wanted) :
+        variant == 1U ? LyricsDisplayMode::Alternate1 :
+        variant == 2U ? LyricsDisplayMode::Alternate2 : LyricsDisplayMode::Original;
+    out->effective_mode = mode;
+    const LyricsDocument *selected = &primary;
+    const LyricsRole role = mode == LyricsDisplayMode::Translation ? LyricsRole::Translation :
+        mode == LyricsDisplayMode::Romanization ? LyricsRole::Romanization : LyricsRole::Original;
+    if (role == LyricsRole::Translation && primary.translation) selected = primary.translation;
+    if (role == LyricsRole::Romanization && primary.romanization) selected = primary.romanization;
+    const uint8_t alternate = mode == LyricsDisplayMode::Alternate1 ? 1U :
+        mode == LyricsDisplayMode::Alternate2 ? 2U : 0U;
+    out->line_count = selected->line_count;
+    const uint32_t current = lyrics_group_at(*selected,position_ms);
+    out->current_line_index = current;
+    const int64_t center = current == UINT32_MAX ? 0 : current;
+    for (size_t slot = 0U; slot < LYRICS_VIEW_WINDOW_LINES; ++slot) {
+        const int64_t index = center + static_cast<int64_t>(slot) - 2;
+        if (index < 0 || index >= selected->line_count) continue;
+        const uint32_t group = static_cast<uint32_t>(index);
+        const LyricsLineRow *row = &lyrics_alternate_row(*selected,group,alternate);
+        if (!alternate && selected == &primary && role != LyricsRole::Original) {
+            const auto *typed = lyrics_role_row(primary,group,role);
+            if (typed) row = typed; // missing single-language line falls back to original
+        }
+        auto &dest = out->lines[slot];
+        dest.valid = true;
+        dest.current = group == current;
+        dest.time_ms = row->time_ms;
+        if (row->duration_ms != LYRICS_UNKNOWN_END) {
+            const int64_t end_ms = static_cast<int64_t>(row->raw_time_ms) +
+                selected->offset_ms + row->duration_ms;
+            dest.end_ms = static_cast<uint32_t>(std::max<int64_t>(0,std::min<int64_t>(UINT32_MAX,end_ms)));
+            dest.has_explicit_end = true;
+        } else if (group+1U < selected->line_count)
+            dest.end_ms = lyrics_group_row(*selected,group+1U).time_ms;
+        lyrics_copy_utf8(dest.text,sizeof(dest.text),lyrics_document_text(*selected,row->text_off));
+        if (!dest.current) continue;
+        lyrics_project_words(*selected,*row,position_ms,&dest);
+        out->alternate_count = static_cast<uint8_t>(lyrics_group_variants(*selected,group)-1U);
+        if (!extras) continue;
+        const bool ts = mode == LyricsDisplayMode::OriginalTranslation || mode == LyricsDisplayMode::All;
+        const bool roma = mode == LyricsDisplayMode::OriginalRomanization || mode == LyricsDisplayMode::All;
+        const LyricsRole roles[] = {LyricsRole::Translation,LyricsRole::Romanization};
+        for (auto companion : roles) {
+            if ((companion == LyricsRole::Translation && !ts) ||
+                (companion == LyricsRole::Romanization && !roma)) continue;
+            const LyricsDocument *owner = nullptr;
+            const auto *extra = lyrics_language_row(primary,group,companion,&owner);
+            if (!extra || !owner) continue;
+            const char *text = lyrics_document_text(*owner,extra->text_off);
+            if (!*text || !strcmp(text,dest.text)) continue;
+            lyrics_copy_utf8(extras->text[extras->count++],LYRICS_VIEW_TEXT_BYTES,text);
+        }
+    }
+}
+
+static LyricsDocument *lyrics_take_optional_document(LyricsDocument *parsed)
+{
+    auto *slot = static_cast<LyricsDocument *>(lyrics_psram_alloc(sizeof(LyricsDocument)));
+    if (!slot) { lyrics_document_release(parsed); return nullptr; }
+    new (slot) LyricsDocument(*parsed);
+    *parsed = {};
+    return slot;
+}
+
+static void lyrics_attach_sidecar(const LyricsLoadRequest &request,
+                                  LyricsRole role, LyricsDocument *parsed)
+{
+    // Transfer independent buffers atomically; interrupted reads never change
+    // current lyrics or playback state. Allocation occurs outside the mutex.
+    auto *slot = lyrics_take_optional_document(parsed);
+    if (!slot) {
+        ESP_LOGW(TAG,"可选语言歌词索引内存不足，保留原文");
+        return;
+    }
+    bool attached = false;
+    if (g_mutex && xSemaphoreTake(g_mutex, portMAX_DELAY) == pdTRUE) {
+        if (!g_storage_handoff && request.request_id == g_latest_request_id &&
+            g_state == LyricsLoadState::Ready && g_document.track_index == request.track_index &&
+            g_document.catalog_generation == request.catalog_generation && g_document.is_nas == request.is_nas) {
+            LyricsDocument *&target = role == LyricsRole::Translation
+                ? g_document.translation : g_document.romanization;
+            if (!target) {
+                target = slot;
+                ++g_revision;
+                attached = true;
+            }
+        }
+        xSemaphoreGive(g_mutex);
+    }
+    if (!attached) { lyrics_document_release(slot); heap_caps_free(slot); }
+}
+
+static void lyrics_load_local_language(const LyricsLoadRequest &request, LyricsRole role,
+                                       char *path, size_t path_capacity)
+{
+    // Named sidecars are opt-in; no new NAS HTTP probes or catalog changes.
+    const char *const translation[] = {".translation.lrc", ".trans.lrc"};
+    const char *const romanization[] = {".roma.lrc", ".roman.lrc"};
+    const char *const *extensions = role == LyricsRole::Translation ? translation : romanization;
+    for (size_t i = 0; i < 2U; ++i) {
+        if (!lyrics_request_is_latest(request.request_id)) return;
+        if (!lyrics_copy_sibling_path(request,extensions[i],path,path_capacity)) continue;
+        char *data = nullptr;
+        size_t size = 0;
+        esp_err_t ret = lyrics_read_file(request,path,&data,&size);
+        LyricsDocument doc = {};
+        if (ret == ESP_OK) ret = lyrics_parse_lrc(data,size,&doc);
+        heap_caps_free(data);
+        if (ret == ESP_OK) {
+            lyrics_attach_sidecar(request,role,&doc);
+            ESP_LOGI(TAG,"可选语言歌词已解析：%s",path);
+            return;
+        }
+        lyrics_document_release(&doc);
+        if (ret == ESP_ERR_INVALID_STATE) return;
+        if (ret != ESP_ERR_NOT_FOUND)
+            ESP_LOGW(TAG,"忽略可选语言歌词：%s err=%s",path,esp_err_to_name(ret));
+    }
+}
+
 static void lyrics_task(void *arg)
 {
     (void)arg;
@@ -1215,6 +1572,12 @@ static void lyrics_task(void *arg)
             static_cast<unsigned long>(request.track_index),
             static_cast<unsigned long>(line_count), static_cast<unsigned long>(row_count),
             static_cast<unsigned long>(word_count), static_cast<unsigned long>(pool_size), path);
+        // Original is already Ready even if optional reads are slow, malformed,
+        // or fail allocation. Each track is independently cancellable.
+        if (!request.is_nas) {
+            lyrics_load_local_language(request,LyricsRole::Translation,path,sizeof(path));
+            lyrics_load_local_language(request,LyricsRole::Romanization,path,sizeof(path));
+        }
     }
 }
 
@@ -1264,6 +1627,9 @@ esp_err_t lyrics_service_start()
         return ESP_ERR_NO_MEM;
     }
 
+    const uint8_t saved_mode = device_settings_lyrics_mode();
+    if (saved_mode < static_cast<uint8_t>(LyricsDisplayMode::Count))
+        g_display_mode = static_cast<LyricsDisplayMode>(saved_mode);
     g_ready = true;
 #if APP_DIAG_BOOT_VERBOSE
     ESP_LOGI(TAG,
@@ -1365,84 +1731,43 @@ bool lyrics_service_request_track(uint32_t track_index)
     return xQueueOverwrite(g_queue, &request) == pdPASS;
 }
 
-bool lyrics_service_get_window(uint32_t track_index, uint64_t position_ms, LyricsWindowSnapshot *out_snapshot, uint8_t variant)
+bool lyrics_service_set_display_mode(LyricsDisplayMode mode)
 {
-    if (!g_ready || g_mutex == nullptr || out_snapshot == nullptr) {
-        return false;
-    }
+    if (!g_ready || !g_mutex || static_cast<uint8_t>(mode) >=
+        static_cast<uint8_t>(LyricsDisplayMode::Count)) return false;
+    if (xSemaphoreTake(g_mutex, portMAX_DELAY) != pdTRUE) return false;
+    const bool allowed = g_state == LyricsLoadState::Ready &&
+        (lyrics_available_modes(g_document) & lyrics_mode_bit(mode));
+    const bool changed = allowed && mode != g_display_mode;
+    if (changed) { g_display_mode = mode; ++g_revision; }
+    xSemaphoreGive(g_mutex);
+    // Preserve session choice even if NVS is unavailable; no playback failure.
+    if (changed) device_settings_set_lyrics_mode(static_cast<uint8_t>(mode));
+    return allowed;
+}
+
+bool lyrics_service_get_window(uint32_t track_index, uint64_t position_ms,
+                               LyricsWindowSnapshot *out_snapshot, uint8_t variant,
+                               LyricsWindowExtras *extras)
+{
+    if (!g_ready || !g_mutex || !out_snapshot) return false;
     *out_snapshot = {};
-
-    if (xSemaphoreTake(g_mutex, portMAX_DELAY) != pdTRUE) {
-        return false;
-    }
-
+    if (extras) *extras = {};
+    if (xSemaphoreTake(g_mutex, portMAX_DELAY) != pdTRUE) return false;
     out_snapshot->state = g_state;
     out_snapshot->result = g_result;
     out_snapshot->revision = g_revision;
     out_snapshot->catalog_generation = g_loading_generation;
     out_snapshot->track_index = g_loading_track;
     out_snapshot->is_nas = g_loading_is_nas;
+    out_snapshot->preferred_mode = g_display_mode;
 
-    if (g_state != LyricsLoadState::Ready || g_document.track_index != track_index ||
-        g_document.is_nas != (player_state_get_source() == PlayerMediaSource::Nas) ||
-        g_document.catalog_generation != g_loading_generation ||
-        g_document.lines == nullptr || g_document.line_count == 0U) {
-        xSemaphoreGive(g_mutex);
-        return true;
+    if (g_state == LyricsLoadState::Ready && g_document.track_index == track_index &&
+        g_document.is_nas == (player_state_get_source() == PlayerMediaSource::Nas) &&
+        g_document.catalog_generation == g_loading_generation &&
+        g_document.lines && g_document.line_count) {
+        lyrics_build_window(g_document, position_ms, g_display_mode, variant, out_snapshot, extras);
     }
-
-    out_snapshot->line_count = g_document.line_count;
-    uint32_t current = UINT32_MAX;
-    uint32_t low = 0U;
-    uint32_t high = g_document.line_count;
-    while (low < high) {
-        const uint32_t mid = low + (high - low) / 2U;
-        if (static_cast<uint64_t>(lyrics_group_row(g_document, mid).time_ms) <= position_ms) {
-            low = mid + 1U;
-        } else {
-            high = mid;
-        }
-    }
-    if (low > 0U) {
-        current = low - 1U;
-    }
-    out_snapshot->current_line_index = current;
-
-    // 五行窗口固定把“当前行”放在中间槽位。歌曲开头/结尾用空白占位，
-    // 不让第一句突然顶到最上面，也避免最后几句上下跳位。
-    const int64_t center_index = current == UINT32_MAX ? 0 : static_cast<int64_t>(current);
-    for (size_t slot = 0U; slot < LYRICS_VIEW_WINDOW_LINES; ++slot) {
-        const int64_t line_index_signed = center_index + static_cast<int64_t>(slot) - 2;
-        if (line_index_signed < 0 || line_index_signed >= static_cast<int64_t>(g_document.line_count)) {
-            continue;
-        }
-        const uint32_t line_index = static_cast<uint32_t>(line_index_signed);
-        LyricsWindowLine &dest = out_snapshot->lines[slot];
-        const uint32_t first = lyrics_group_first(g_document, line_index);
-        const uint32_t next = line_index + 1U < g_document.line_count
-            ? lyrics_group_first(g_document, line_index + 1U) : g_document.row_count;
-        const uint32_t variants = std::min<uint32_t>(next - first, 1U + LYRICS_MAX_ALTERNATES);
-        const LyricsLineRow &source = g_document.lines[first + (variant < variants ? variant : 0U)];
-        dest.valid = true;
-        dest.current = line_index == current;
-        dest.time_ms = source.time_ms;
-        if (source.duration_ms != LYRICS_UNKNOWN_END) {
-            const int64_t end_ms = static_cast<int64_t>(source.raw_time_ms) +
-                g_document.offset_ms + source.duration_ms;
-            dest.end_ms = static_cast<uint32_t>(std::max<int64_t>(0, std::min<int64_t>(UINT32_MAX, end_ms)));
-            dest.has_explicit_end = true;
-        } else if (line_index + 1U < g_document.line_count) {
-            dest.end_ms = lyrics_group_row(g_document, line_index + 1U).time_ms;
-        }
-        lyrics_copy_utf8(dest.text, sizeof(dest.text),
-                         lyrics_document_text(g_document, source.text_off));
-        if (dest.current) {
-            lyrics_project_words(g_document, source, position_ms, &dest);
-            out_snapshot->alternate_count = static_cast<uint8_t>(variants - 1U);
-        }
-    }
-
     xSemaphoreGive(g_mutex);
     return true;
 }
-

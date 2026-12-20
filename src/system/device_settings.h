@@ -62,6 +62,7 @@ enum class DeviceMusicLibrarySource : uint8_t {
     Nas,
 };
 
+static constexpr uint8_t DEVICE_LYRICS_MODE_MAX = 7U;
 static constexpr size_t DEVICE_UI_FONT_FILENAME_MAX = 128U;
 static constexpr size_t DEVICE_MUSIC_FOLDER_PATH_MAX = 384U;
 
@@ -106,6 +107,7 @@ struct DeviceSettingsSnapshot {
     bool player_controls_auto_hide_enabled = true;
     uint8_t nsf_gain_compensation_db = 3U;  // 电子音流专用 CS43131 数字衰减补偿，0~6dB。
     bool remember_volume = true;
+    uint8_t lyrics_mode = 0U; // LyricsDisplayMode numeric preference, 0=原文
     char ui_font_file[DEVICE_UI_FONT_FILENAME_MAX] = "思源粗黑.bin";  // /FONTS 下的默认界面字体文件名。
 };
 
@@ -138,6 +140,8 @@ esp_err_t device_settings_set_aux_key_mode(DeviceAuxKeyMode mode);
 esp_err_t device_settings_set_auto_screen_off_seconds(uint16_t seconds);
 esp_err_t device_settings_set_aod_enabled(bool enabled);
 esp_err_t device_settings_set_animation_mode(DeviceAnimationMode mode);
+uint8_t device_settings_lyrics_mode();
+esp_err_t device_settings_set_lyrics_mode(uint8_t mode);
 esp_err_t device_settings_set_music_list_scope(DeviceMusicListScope scope);
 esp_err_t device_settings_set_music_library_source(DeviceMusicLibrarySource source);
 esp_err_t device_settings_set_cassette_dynamic_tint_enabled(bool enabled);
@@ -181,3 +185,4 @@ const char *device_settings_aux_key_mode_name(DeviceAuxKeyMode mode);
 const char *device_settings_animation_mode_name(DeviceAnimationMode mode);
 const char *device_settings_music_list_scope_name(DeviceMusicListScope scope);
 const char *device_settings_music_library_source_name(DeviceMusicLibrarySource source);
+

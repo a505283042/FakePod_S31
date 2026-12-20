@@ -421,7 +421,8 @@ static void spectrum_update_current_lyric(
 
     const uint64_t position_ms = audio.track_index == track_index ? audio.position_ms : 0U;
     LyricsWindowSnapshot window = {};
-    if (!lyrics_service_get_window(track_index, position_ms, &window)) {
+    LyricsWindowExtras extras = {};
+    if (!lyrics_service_get_window(track_index, position_ms, &window, LYRICS_USE_DISPLAY_MODE, &extras)) {
         return;
     }
 
@@ -456,6 +457,16 @@ static void spectrum_update_current_lyric(
     g_last_lyrics_document_revision = window.revision;
     g_last_lyrics_line = window.current_line_index;
 
+    // The spectrum reserves two text lines. Prefer one companion only when
+    // both fit in a single row; do not truncate the primary to force a third.
+    if (extras.count &&
+        lyrics_text_measure_width(current.text) <= SPECTRUM_LYRIC_TEXT_MAX_W &&
+        lyrics_text_measure_width(extras.text[0]) <= SPECTRUM_LYRIC_TEXT_MAX_W) {
+        char combined[2U * LYRICS_VIEW_TEXT_BYTES] = {};
+        snprintf(combined,sizeof(combined),"%s\n%s",current.text,extras.text[0]);
+        lv_label_set_text(g_lyric,combined);
+        return;
+    }
     char formatted[SPECTRUM_LYRIC_FORMATTED_BYTES] = {};
     lyrics_text_format_balanced(
         current.text,
@@ -1585,3 +1596,4 @@ bool spectrum_view_set_style(uint8_t style)
     spectrum_apply_style_layout();
     return true;
 }
+

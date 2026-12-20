@@ -76,6 +76,8 @@ struct LyricsLayout
     int32_t y[LYRICS_VIEW_WINDOW_LINES] = {};
     int32_t h[LYRICS_VIEW_WINDOW_LINES] = {};
     bool current_two_lines = false;
+    int32_t primary_h = LYRICS_CURRENT_SINGLE_H;
+    uint8_t aux_slots = 0;
 };
 
 static lv_obj_t *g_root = nullptr;
@@ -84,6 +86,13 @@ static lv_obj_t *g_artist = nullptr;
 static lv_obj_t *g_status = nullptr;
 static lv_obj_t *g_lines[LYRICS_VIEW_WINDOW_LINES] = {};
 static lv_obj_t *g_time = nullptr;
+static lv_obj_t *g_language_button = nullptr;
+static lv_obj_t *g_language_label = nullptr;
+static lv_obj_t *g_language_menu = nullptr;
+static lv_obj_t *g_aux_lines[2] = {};
+static uint16_t g_language_modes = 0;
+static LyricsDisplayMode g_language_effective = LyricsDisplayMode::Original;
+static constexpr int32_t kAuxLineHeight = 30;
 static lv_timer_t *g_poll_timer = nullptr;
 static lv_timer_t *g_motion_timer = nullptr;
 
@@ -138,6 +147,9 @@ static uint64_t g_clock_anchor_position_ms = 0U;
 static int64_t g_clock_anchor_us = 0;
 
 static void lyrics_view_cancel_motion(bool snap_to_rest);
+static void lyrics_view_timer_cb(lv_timer_t *timer);
+static void lyrics_view_label_set_text_if_changed(lv_obj_t *label, const char *text);
+static void lyrics_view_language_menu_close();
 
 static lv_obj_t *lyrics_view_create_label(
     lv_obj_t *parent,
@@ -147,6 +159,7 @@ static lv_obj_t *lyrics_view_create_label(
     int32_t height)
 {
     lv_obj_t *label = lv_label_create(parent);
+    if (!label) return nullptr;
     ui_common_lock_object(label);
     lv_label_set_text(label, text != nullptr ? text : "");
     lv_label_set_long_mode(label, LV_LABEL_LONG_DOT);
@@ -428,6 +441,10 @@ static void lyrics_view_root_tap_cb(lv_event_t *event)
         !gesture_router_press_was_tap(LYRICS_OVERLAY_TAP_MAX_MOVE_PX)) {
         return;
     }
+    if (g_language_menu) {
+        lyrics_view_language_menu_close();
+        return;
+    }
     if (g_overlay_visible) {
         lyrics_view_overlay_hide();
         return;
@@ -440,6 +457,122 @@ static void lyrics_view_root_tap_cb(lv_event_t *event)
         return;
     }
     lyrics_view_overlay_show();
+}
+
+static const char *lyrics_view_language_name(LyricsDisplayMode mode)
+{
+    switch (mode) {
+    case LyricsDisplayMode::Original: return "原文";
+    case LyricsDisplayMode::Translation: return "翻译";
+    case LyricsDisplayMode::Romanization: return "罗马音";
+    case LyricsDisplayMode::OriginalTranslation: return "原文＋翻译";
+    case LyricsDisplayMode::OriginalRomanization: return "原文＋罗马音";
+    case LyricsDisplayMode::All: return "全部";
+    case LyricsDisplayMode::Alternate1: return "副轨 1";
+    case LyricsDisplayMode::Alternate2: return "副轨 2";
+    default: return "原文";
+    }
+}
+
+static void lyrics_view_language_menu_close()
+{
+    if (!g_language_menu) return;
+    lv_obj_t *menu = g_language_menu;
+    g_language_menu = nullptr;
+    lv_obj_add_flag(menu,LV_OBJ_FLAG_HIDDEN);
+    // May be called from a child click callback; delete outside event dispatch.
+    lv_obj_delete_async(menu);
+}
+
+static void lyrics_view_language_select_cb(lv_event_t *event)
+{
+    if (!event || lv_event_get_code(event) != LV_EVENT_CLICKED ||
+        lyrics_view_click_suppressed() || !g_language_menu) return;
+    const auto mode = static_cast<LyricsDisplayMode>(
+        reinterpret_cast<uintptr_t>(lv_event_get_user_data(event)));
+    if (!(g_language_modes & lyrics_mode_bit(mode))) return;
+    lyrics_view_language_menu_close();
+    if (lyrics_service_set_display_mode(mode)) lyrics_view_timer_cb(nullptr);
+}
+
+static void lyrics_view_language_button_cb(lv_event_t *event)
+{
+    if (!event || lv_event_get_code(event) != LV_EVENT_CLICKED ||
+        lyrics_view_click_suppressed() || !g_language_modes || bt_audio_avrc_is_sink_mode()) return;
+    if (g_language_menu) { lyrics_view_language_menu_close(); return; }
+    lyrics_view_overlay_hide();
+    lyrics_view_timer_cb(nullptr);
+    if (!g_language_modes) return;
+    // A compact drop-down; unavailable semantic modes are visible but disabled.
+    g_language_menu = lv_obj_create(g_root);
+    if (!g_language_menu) return;
+    ui_common_lock_object(g_language_menu);
+    lv_obj_set_style_bg_color(g_language_menu,lv_color_hex(0x10151C),0);
+    lv_obj_set_style_bg_opa(g_language_menu,LV_OPA_COVER,0);
+    lv_obj_set_style_radius(g_language_menu,12,0);
+    lv_obj_set_style_border_width(g_language_menu,1,0);
+    lv_obj_set_style_border_color(g_language_menu,lv_color_hex(0x354350),0);
+    lv_obj_set_style_pad_all(g_language_menu,0,0);
+    lv_obj_clear_flag(g_language_menu,LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(g_language_menu,LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_event_cb(g_language_menu,lyrics_view_control_capture_cb,LV_EVENT_ALL,nullptr);
+
+    int32_t row = 0;
+    for (uint8_t value = 0; value < static_cast<uint8_t>(LyricsDisplayMode::Count); ++value) {
+        const auto mode = static_cast<LyricsDisplayMode>(value);
+        const bool available = (g_language_modes & lyrics_mode_bit(mode)) != 0U;
+        if (value >= static_cast<uint8_t>(LyricsDisplayMode::Alternate1) && !available) continue;
+        lv_obj_t *button = lv_button_create(g_language_menu);
+        if (!button) { lyrics_view_language_menu_close(); return; }
+        ui_common_lock_object(button);
+        lv_obj_set_pos(button,6,4+row*34);
+        lv_obj_set_size(button,260,32);
+        lv_obj_set_style_radius(button,7,0);
+        lv_obj_set_style_border_width(button,0,0);
+        lv_obj_set_style_shadow_width(button,0,0);
+        lv_obj_set_style_bg_color(button,lv_color_hex(mode == g_language_effective ? 0x29465A : 0x10151C),0);
+        lv_obj_set_style_bg_opa(button,LV_OPA_COVER,0);
+        lv_obj_t *label = lv_label_create(button);
+        if (!label) { lyrics_view_language_menu_close(); return; }
+        ui_common_lock_object(label);
+        lv_obj_set_style_text_font(label,font_manager_get_ui_font(),0);
+        lv_obj_set_style_text_color(label,lv_color_hex(available ? 0xE8EDF2 : 0x505864),0);
+        lv_label_set_text(label,lyrics_view_language_name(mode));
+        lv_obj_center(label);
+        lv_obj_add_event_cb(button,lyrics_view_control_capture_cb,LV_EVENT_ALL,nullptr);
+        if (available)
+            lv_obj_add_event_cb(button,lyrics_view_language_select_cb,LV_EVENT_CLICKED,
+                               reinterpret_cast<void *>(static_cast<uintptr_t>(value)));
+        else lv_obj_add_state(button,LV_STATE_DISABLED);
+        ++row;
+    }
+    lv_obj_set_size(g_language_menu,274,8+row*34);
+    lv_obj_align(g_language_menu,LV_ALIGN_TOP_MID,0,115);
+    lv_obj_move_foreground(g_language_menu);
+    screen_lock_simple_raise();
+}
+
+static void lyrics_view_language_sync(const LyricsWindowSnapshot *window)
+{
+    const uint16_t available = window && window->state == LyricsLoadState::Ready
+        ? window->available_modes : 0U;
+    const auto mode = available ? window->effective_mode : LyricsDisplayMode::Original;
+    if (available != g_language_modes || mode != g_language_effective) {
+        lyrics_view_language_menu_close();
+        g_language_modes = available;
+        g_language_effective = mode;
+    }
+    if (!g_language_button || !g_language_label) return;
+    const char *text = lyrics_view_language_name(mode);
+    lyrics_view_label_set_text_if_changed(g_language_label,text);
+    const bool disabled = lv_obj_has_state(g_language_button,LV_STATE_DISABLED);
+    if (available && disabled) lv_obj_remove_state(g_language_button,LV_STATE_DISABLED);
+    else if (!available && !disabled) lv_obj_add_state(g_language_button,LV_STATE_DISABLED);
+    // Bluetooth has a different, single mobile lyric stream; hide local selector.
+    const bool hide = bt_audio_avrc_is_sink_mode();
+    const bool hidden = lv_obj_has_flag(g_language_button,LV_OBJ_FLAG_HIDDEN);
+    if (hide && !hidden) lv_obj_add_flag(g_language_button,LV_OBJ_FLAG_HIDDEN);
+    else if (!hide && hidden) lv_obj_remove_flag(g_language_button,LV_OBJ_FLAG_HIDDEN);
 }
 
 static uint32_t lyrics_view_current_track()
@@ -846,7 +979,11 @@ static LyricsLayout lyrics_view_build_layout(const LyricsWindowSnapshot &window)
     layout.current_two_lines = lyrics_view_current_needs_two_lines(window);
     layout.h[0] = LYRICS_FAR_H;
     layout.h[1] = LYRICS_NEAR_H;
-    layout.h[2] = layout.current_two_lines ? LYRICS_CURRENT_DOUBLE_H : LYRICS_CURRENT_SINGLE_H;
+    layout.primary_h = layout.current_two_lines ? LYRICS_CURRENT_DOUBLE_H : LYRICS_CURRENT_SINGLE_H;
+    layout.aux_slots = window.effective_mode == LyricsDisplayMode::All ? 2U :
+        (window.effective_mode == LyricsDisplayMode::OriginalTranslation ||
+         window.effective_mode == LyricsDisplayMode::OriginalRomanization) ? 1U : 0U;
+    layout.h[2] = layout.primary_h + layout.aux_slots * kAuxLineHeight;
     layout.h[3] = LYRICS_NEAR_H;
     layout.h[4] = LYRICS_FAR_H;
 
@@ -864,7 +1001,11 @@ static void lyrics_view_apply_line_role(size_t slot, const LyricsLayout &layout,
         return;
     }
     lv_obj_t *line = g_lines[slot];
-    lv_obj_set_size(line, LYRICS_LINE_W, layout.h[slot]);
+    // Combined view uses the outer two slots as vertical headroom.
+    if (layout.aux_slots && (slot == 0U || slot == 4U))
+        lv_obj_add_flag(line,LV_OBJ_FLAG_HIDDEN);
+    else lv_obj_remove_flag(line,LV_OBJ_FLAG_HIDDEN);
+    lv_obj_set_size(line, LYRICS_LINE_W, slot == 2U ? layout.primary_h : layout.h[slot]);
     lv_obj_set_style_text_line_space(line, is_current ? LYRICS_CURRENT_LINE_SPACE : 0, 0);
 
     if (is_current) {
@@ -887,6 +1028,11 @@ static void lyrics_view_set_positions(const int32_t y[LYRICS_VIEW_WINDOW_LINES])
             lv_obj_set_pos(g_lines[i], LYRICS_LINE_X, y[i]);
         }
     }
+    for (size_t i = 0U; i < 2U; ++i) {
+        if (g_aux_lines[i])
+            lv_obj_set_pos(g_aux_lines[i],LYRICS_LINE_X,
+                y[2] + g_rest_layout.primary_h + static_cast<int32_t>(i)*kAuxLineHeight);
+    }
 }
 
 static void lyrics_view_cancel_motion(bool snap_to_rest)
@@ -904,6 +1050,9 @@ static void lyrics_view_clear_lines()
 {
     lyrics_view_cancel_motion(false);
     g_have_layout = false;
+    for (auto *aux : g_aux_lines) {
+        if (aux) { lv_label_set_text(aux,""); lv_obj_add_flag(aux,LV_OBJ_FLAG_HIDDEN); }
+    }
     for (size_t i = 0U; i < LYRICS_VIEW_WINDOW_LINES; ++i) {
         if (g_lines[i] != nullptr) {
             lv_label_set_text(g_lines[i], "");
@@ -933,7 +1082,8 @@ static void lyrics_view_refresh_header(uint32_t track_index)
     lv_label_set_text(g_artist, view.artist != nullptr ? view.artist : "");
 }
 
-static void lyrics_view_apply_ready_window(const LyricsWindowSnapshot &window, bool animate_forward)
+static void lyrics_view_apply_ready_window(const LyricsWindowSnapshot &window, bool animate_forward,
+                                           const LyricsWindowExtras *extras = nullptr)
 {
     if (g_status != nullptr) {
         lv_obj_add_flag(g_status, LV_OBJ_FLAG_HIDDEN);
@@ -968,6 +1118,16 @@ static void lyrics_view_apply_ready_window(const LyricsWindowSnapshot &window, b
         lyrics_view_apply_line_role(i, new_layout, line.current);
     }
 
+    for (size_t i = 0U; i < 2U; ++i) {
+        if (!g_aux_lines[i]) continue;
+        if (extras && i < extras->count && i < new_layout.aux_slots) {
+            lyrics_view_label_set_text_if_changed(g_aux_lines[i],extras->text[i]);
+            lv_obj_remove_flag(g_aux_lines[i],LV_OBJ_FLAG_HIDDEN);
+        } else {
+            lyrics_view_label_set_text_if_changed(g_aux_lines[i],"");
+            lv_obj_add_flag(g_aux_lines[i],LV_OBJ_FLAG_HIDDEN);
+        }
+    }
     g_rest_layout = new_layout;
     g_have_layout = true;
 
@@ -1001,14 +1161,15 @@ static void lyrics_view_apply_ready_window(const LyricsWindowSnapshot &window, b
 
 static void lyrics_view_apply_window_state(
     const LyricsWindowSnapshot &window,
-    bool animate_forward)
+    bool animate_forward,
+    const LyricsWindowExtras *extras)
 {
     if (g_status == nullptr) {
         return;
     }
 
     if (window.state == LyricsLoadState::Ready) {
-        lyrics_view_apply_ready_window(window, animate_forward);
+        lyrics_view_apply_ready_window(window, animate_forward, extras);
         return;
     }
 
@@ -1110,6 +1271,7 @@ static void lyrics_view_request_if_needed(uint32_t track_index)
     if (!lyrics_service_is_ready() || track_index == UINT32_MAX ||
         (track_index == g_requested_track && is_nas == g_requested_is_nas &&
          generation == g_requested_generation)) return;
+    lyrics_view_language_sync(nullptr);
     g_last_document_revision = 0U;
     g_last_current_line = UINT32_MAX;
     g_last_time_second = UINT32_MAX;
@@ -1213,6 +1375,7 @@ static void lyrics_view_timer_cb(lv_timer_t *timer)
     // 这里不读本地歌词服务，避免继续显示上一首本地歌曲的歌词。
     static bool overlay_mode_gray_painted = false;
     if (bt_audio_avrc_is_sink_mode()) {
+        lyrics_view_language_sync(nullptr);
         if (!overlay_mode_gray_painted) {
             // 切入蓝牙接收时把循环模式按钮重绘为置灰态。
             overlay_mode_gray_painted = true;
@@ -1251,6 +1414,7 @@ static void lyrics_view_timer_cb(lv_timer_t *timer)
     g_phone_album_text[0] = '\0';
 
     if (!lyrics_service_is_ready()) {
+        lyrics_view_language_sync(nullptr);
         if (g_status != nullptr) {
             lyrics_view_clear_lines();
             lv_label_set_text(g_status, "歌词服务不可用");
@@ -1261,6 +1425,7 @@ static void lyrics_view_timer_cb(lv_timer_t *timer)
 
     const uint32_t track_index = lyrics_view_current_track();
     if (track_index == UINT32_MAX) {
+        lyrics_view_language_sync(nullptr);
         return;
     }
     lyrics_view_refresh_header(track_index);
@@ -1289,9 +1454,12 @@ static void lyrics_view_timer_cb(lv_timer_t *timer)
     }
 
     LyricsWindowSnapshot window = {};
-    if (!lyrics_service_get_window(track_index, position_ms, &window)) {
+    LyricsWindowExtras extras = {};
+    if (!lyrics_service_get_window(track_index, position_ms, &window, LYRICS_USE_DISPLAY_MODE, &extras)) {
+        lyrics_view_language_sync(nullptr);
         return;
     }
+    lyrics_view_language_sync(&window);
 
     const bool document_changed = window.revision != g_last_document_revision;
     const bool line_changed = window.current_line_index != g_last_current_line;
@@ -1309,7 +1477,7 @@ static void lyrics_view_timer_cb(lv_timer_t *timer)
 
         g_last_document_revision = window.revision;
         g_last_current_line = window.current_line_index;
-        lyrics_view_apply_window_state(window, animate_forward);
+        lyrics_view_apply_window_state(window, animate_forward, &extras);
     }
 
     if (audio_ok && audio.track_index == track_index) {
@@ -1360,6 +1528,36 @@ void lyrics_view_create(lv_obj_t *screen)
     for (size_t i = 0U; i < LYRICS_VIEW_WINDOW_LINES; ++i) {
         g_lines[i] = lyrics_view_create_label(g_root, "", lv_color_hex(0x6F7782), LYRICS_LINE_W, LYRICS_NEAR_H);
         lv_obj_set_pos(g_lines[i], LYRICS_LINE_X, 112 + static_cast<int32_t>(i) * 48);
+    }
+
+    for (size_t i = 0U; i < 2U; ++i) {
+        g_aux_lines[i] = lyrics_view_create_label(g_root,"",lv_color_hex(0xAEB5BF),LYRICS_LINE_W,kAuxLineHeight);
+        if (g_aux_lines[i]) lv_obj_add_flag(g_aux_lines[i],LV_OBJ_FLAG_HIDDEN);
+    }
+    g_language_button = lv_button_create(g_root);
+    if (g_language_button) {
+        ui_common_lock_object(g_language_button);
+        lv_obj_set_size(g_language_button,204,28);
+        lv_obj_align(g_language_button,LV_ALIGN_TOP_MID,0,85);
+        lv_obj_set_style_radius(g_language_button,14,0);
+        lv_obj_set_style_bg_color(g_language_button,lv_color_hex(0x202C38),0);
+        lv_obj_set_style_bg_opa(g_language_button,LV_OPA_COVER,0);
+        lv_obj_set_style_shadow_width(g_language_button,0,0);
+        lv_obj_set_style_pad_all(g_language_button,0,0);
+        lv_obj_set_style_bg_color(g_language_button,lv_color_hex(0x10151C),LV_STATE_DISABLED);
+        g_language_label = lv_label_create(g_language_button);
+        lv_obj_add_state(g_language_button,LV_STATE_DISABLED);
+        if (g_language_label) {
+            ui_common_lock_object(g_language_label);
+            lv_obj_set_style_text_font(g_language_label,font_manager_get_ui_font(),0);
+            lv_obj_set_style_text_color(g_language_label,lv_color_hex(0xD5DFE8),0);
+            lv_label_set_text(g_language_label,"原文");
+            lv_obj_center(g_language_label);
+            lv_obj_add_event_cb(g_language_button,lyrics_view_control_capture_cb,LV_EVENT_ALL,nullptr);
+            lv_obj_add_event_cb(g_language_button,lyrics_view_language_button_cb,LV_EVENT_CLICKED,nullptr);
+        } else {
+            lv_obj_add_flag(g_language_button,LV_OBJ_FLAG_HIDDEN);
+        }
     }
 
     g_status = lyrics_view_create_label(g_root, "正在加载歌词…", lv_color_hex(0xAEB5BF), 380, 74);
@@ -1507,6 +1705,7 @@ void lyrics_view_open()
     if (g_overlay_timer != nullptr) {
         lv_timer_pause(g_overlay_timer);
     }
+    lyrics_view_language_sync(nullptr);
     lyrics_view_clear_lines();
     if (g_status != nullptr) {
         lv_label_set_text(g_status, "正在加载歌词…");
@@ -1543,6 +1742,7 @@ void lyrics_view_close()
     if (g_poll_timer != nullptr) {
         lv_timer_pause(g_poll_timer);
     }
+    lyrics_view_language_menu_close();
     lyrics_view_overlay_hide();
     gesture_router_set_vertical_adjust_enabled(false);
     lyrics_view_cancel_motion(false);
@@ -1555,6 +1755,7 @@ void lyrics_view_suspend_for_app_switch()
     if (g_root == nullptr || !g_visible) return;
 
     // PreserveBackground 只冻结呈现；歌词文档、当前行和请求身份全部保留。
+    lyrics_view_language_menu_close();
     g_visible = false;
     if (g_poll_timer != nullptr) lv_timer_pause(g_poll_timer);
     if (g_motion_timer != nullptr) lv_timer_pause(g_motion_timer);
@@ -1612,3 +1813,4 @@ bool lyrics_view_motion_is_active()
 {
     return g_visible && g_motion_active;
 }
+

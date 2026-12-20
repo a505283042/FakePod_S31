@@ -22,6 +22,18 @@ static constexpr size_t LYRICS_VIEW_WINDOW_LINES = 5U;
 static constexpr size_t LYRICS_VIEW_TEXT_BYTES = 192U;
 static constexpr size_t LYRICS_MAX_ALTERNATES = 2U;
 
+enum class LyricsDisplayMode : uint8_t
+{
+    Original = 0, Translation, Romanization, OriginalTranslation,
+    OriginalRomanization, All, Alternate1, Alternate2, Count
+};
+static constexpr uint16_t lyrics_mode_bit(LyricsDisplayMode mode)
+{
+    return static_cast<uint8_t>(mode) < static_cast<uint8_t>(LyricsDisplayMode::Count)
+        ? static_cast<uint16_t>(1U << static_cast<uint8_t>(mode)) : 0U;
+}
+static constexpr uint8_t LYRICS_USE_DISPLAY_MODE = UINT8_MAX;
+
 struct LyricsWindowLine
 {
     bool valid = false;
@@ -51,7 +63,18 @@ struct LyricsWindowSnapshot
     LyricsWindowLine lines[LYRICS_VIEW_WINDOW_LINES] = {};
     // The format does not necessarily identify the language of simultaneous lines.
     uint8_t alternate_count = 0;
+    uint16_t available_modes = 0;
+    LyricsDisplayMode preferred_mode = LyricsDisplayMode::Original;
+    LyricsDisplayMode effective_mode = LyricsDisplayMode::Original;
 };
+
+// Optional current-line companion text; compact views need not allocate this.
+struct LyricsWindowExtras
+{
+    uint8_t count = 0;
+    char text[2][LYRICS_VIEW_TEXT_BYTES] = {};
+};
+bool lyrics_service_set_display_mode(LyricsDisplayMode mode);
 
 // 启动低优先级 LyricsTask。任务平时阻塞等待请求，不参与 AudioTask 热路径。
 esp_err_t lyrics_service_start();
@@ -65,9 +88,12 @@ void lyrics_service_resume_storage_after_handoff();
 bool lyrics_service_request_track(uint32_t track_index);
 
 // 根据 AudioStateSnapshot.position_ms 获取当前行前后各两行的只读副本。
-// variant=0 is primary, 1/2 are unlabelled alternatives if present.
+// Default follows shared display preference; explicit variant=0/1/2 selects
+// original/unnamed alternative without changing that preference.
 bool lyrics_service_get_window(uint32_t track_index, uint64_t position_ms,
-                               LyricsWindowSnapshot *out_snapshot, uint8_t variant = 0);
+                               LyricsWindowSnapshot *out_snapshot,
+                               uint8_t variant = LYRICS_USE_DISPLAY_MODE,
+                               LyricsWindowExtras *extras = nullptr);
 
 const char *lyrics_load_state_name_cn(LyricsLoadState state);
 

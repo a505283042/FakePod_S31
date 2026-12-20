@@ -14,6 +14,7 @@ def section(a, b):
 
 prefix = r'''
 #include <algorithm>
+#include <new>
 #include <cassert>
 #include <cstdio>
 #include <cstdlib>
@@ -162,6 +163,89 @@ int main() {
         assert(!strcmp(text(d,0),"A"));
         release(d); puts("PASS actual GBK / UTF-16LE conversion");
     }
+    {
+        auto d = parse("[tool:LDDC test]\n[00:10.00]Hoshi\n[00:10.00]<00:10.00>星<00:11.00>\n[00:10.00]Star\n[00:12.00]次\n");
+        LyricsWindowSnapshot snap = {};
+        LyricsWindowExtras extras = {};
+        lyrics_build_window(d,10500,LyricsDisplayMode::All,LYRICS_USE_DISPLAY_MODE,&snap,&extras);
+        assert(!strcmp(snap.lines[2].text,"星") && snap.lines[2].word_timed &&
+               snap.lines[2].active_word_progress_permille == 500);
+        assert(extras.count == 2 && !strcmp(extras.text[0],"Star") && !strcmp(extras.text[1],"Hoshi"));
+        snap = {}; extras = {};
+        lyrics_build_window(d,10500,LyricsDisplayMode::Romanization,LYRICS_USE_DISPLAY_MODE,&snap,&extras);
+        assert(!strcmp(snap.lines[2].text,"Hoshi") && !snap.lines[2].word_timed);
+        snap = {}; extras = {};
+        lyrics_build_window(d,12000,LyricsDisplayMode::All,LYRICS_USE_DISPLAY_MODE,&snap,&extras);
+        assert(!strcmp(snap.lines[2].text,"次") && extras.count == 0);
+        release(d); puts("PASS LDDC default triple / partial lines / all and roman modes");
+    }
+    {
+        auto d = parse("[fakepod:orig,ts]\n[00:01.00]A\n[00:01.00]译\n[00:03.00]B\n");
+        LyricsWindowSnapshot snap = {};
+        lyrics_build_window(d,1000,LyricsDisplayMode::Translation,LYRICS_USE_DISPLAY_MODE,&snap,nullptr);
+        assert(!strcmp(snap.lines[2].text,"译"));
+        assert(!(snap.available_modes & lyrics_mode_bit(LyricsDisplayMode::Romanization)));
+        snap = {};
+        lyrics_build_window(d,1000,LyricsDisplayMode::All,LYRICS_USE_DISPLAY_MODE,&snap,nullptr);
+        assert(snap.effective_mode == LyricsDisplayMode::OriginalTranslation);
+        release(d); puts("PASS explicit combined track declaration and partial availability");
+    }
+    {
+        auto d = parse("[00:01.00]A\n[00:01.00]B\n");
+        LyricsWindowSnapshot snap = {};
+        lyrics_build_window(d,1000,LyricsDisplayMode::Translation,LYRICS_USE_DISPLAY_MODE,&snap,nullptr);
+        assert(snap.effective_mode == LyricsDisplayMode::Original);
+        assert(snap.available_modes & lyrics_mode_bit(LyricsDisplayMode::Alternate1));
+        assert(!(snap.available_modes & lyrics_mode_bit(LyricsDisplayMode::Translation)));
+        snap = {};
+        lyrics_build_window(d,1000,LyricsDisplayMode::Alternate1,LYRICS_USE_DISPLAY_MODE,&snap,nullptr);
+        assert(!strcmp(snap.lines[2].text,"B"));
+        release(d); puts("PASS ambiguous groups retain neutral alternate");
+    }
+    {
+        auto d = parse("[00:10.000]A\n[00:12.000]B\n[00:15.000]C\n");
+        auto trans = parse("[00:10.200]译甲\n[00:15.050]译丙\n");
+        auto roma = parse("[00:10.000]<00:10.000>Roma<00:11.000>\n");
+        d.translation = static_cast<LyricsDocument *>(lyrics_psram_alloc(sizeof(LyricsDocument)));
+        d.romanization = static_cast<LyricsDocument *>(lyrics_psram_alloc(sizeof(LyricsDocument)));
+        assert(d.translation && d.romanization);
+        new (d.translation) LyricsDocument(trans);
+        new (d.romanization) LyricsDocument(roma);
+        LyricsWindowSnapshot snap = {};
+        LyricsWindowExtras extras = {};
+        lyrics_build_window(d,10500,LyricsDisplayMode::All,LYRICS_USE_DISPLAY_MODE,&snap,&extras);
+        assert(extras.count == 2 && !strcmp(extras.text[0],"译甲") && !strcmp(extras.text[1],"Roma"));
+        snap = {}; extras = {};
+        lyrics_build_window(d,12000,LyricsDisplayMode::All,LYRICS_USE_DISPLAY_MODE,&snap,&extras);
+        assert(!strcmp(snap.lines[2].text,"B") && extras.count == 0); // never repeat previous translation
+        snap = {}; extras = {};
+        lyrics_build_window(d,15200,LyricsDisplayMode::Translation,LYRICS_USE_DISPLAY_MODE,&snap,&extras);
+        assert(snap.current_line_index == 1 && !strcmp(snap.lines[2].text,"译丙"));
+        snap = {}; extras = {};
+        lyrics_build_window(d,10300,LyricsDisplayMode::Translation,LYRICS_USE_DISPLAY_MODE,&snap,&extras);
+        assert(snap.current_line_index == 0 && !strcmp(snap.lines[2].text,"译甲"));
+        release(d); puts("PASS independent sidecars / nearest alignment / seek / ownership release");
+    }
+
+    {
+        auto d = parse("[tool:LDDC test]\n[00:01.00]<00:01.00>A<00:01.50>B<00:02.00>\n[00:01.00]<00:01.00>译<00:02.00>\n");
+        assert(lyrics_available_modes(d)&lyrics_mode_bit(LyricsDisplayMode::Translation));
+        release(d);
+        d = parse("[tool:LDDC test]\n[00:01.00]A\n[00:01.00]B\n");
+        assert(!(lyrics_available_modes(d)&lyrics_mode_bit(LyricsDisplayMode::Translation)));
+        release(d); puts("PASS LDDC paired timing evidence vs ambiguous pair");
+    }
+    {
+        auto d = parse("[00:01.00]A\n");
+        auto extra = parse("[00:01.00]B\n");
+        fail_at = alloc_calls+1;
+        assert(lyrics_take_optional_document(&extra) == nullptr);
+        fail_at = 0;
+        assert(!extra.lines && !extra.text_pool && !d.translation);
+        assert(!strcmp(text(d,0),"A"));
+        release(d); puts("PASS optional language ownership allocation failure preserves primary");
+    }
+
 }
 '''
 with tempfile.TemporaryDirectory() as t:
@@ -181,7 +265,7 @@ ESP_ERR_NOT_SUPPORTED=6 };
 void *heap_caps_malloc(size_t, unsigned);
 void heap_caps_free(void *);
 """)
-    source = prefix + section("static constexpr size_t LYRICS_FILE_MAX_BYTES", "static constexpr size_t LYRICS_READ_CHUNK_BYTES") + section("static constexpr size_t LYRICS_MAX_TIMESTAMPS_PER_TEXT_LINE", "struct LyricsLoadRequest") + section("struct LyricsWordRow", "static QueueHandle_t") + section("static void *lyrics_psram_alloc", "static bool lyrics_request_is_latest") + section("static bool parse_uint_component", "static const char *lyrics_document_text") + tests
+    source = prefix + section("static constexpr size_t LYRICS_FILE_MAX_BYTES", "static constexpr size_t LYRICS_READ_CHUNK_BYTES") + section("static constexpr size_t LYRICS_MAX_TIMESTAMPS_PER_TEXT_LINE", "struct LyricsLoadRequest") + section("struct LyricsWordRow", "static QueueHandle_t") + section("static void *lyrics_psram_alloc", "static bool lyrics_request_is_latest") + section("static bool parse_uint_component", "static void lyrics_attach_sidecar") + tests
     (p/"test.cpp").write_text(source)
     exe=p/"test"
     subprocess.run(["g++","-std=c++17","-Wall","-Wextra","-Werror","-fsanitize=undefined","-fno-sanitize-recover=all",
