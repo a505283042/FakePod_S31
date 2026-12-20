@@ -105,7 +105,7 @@
 #define FAKEPOD_AUX_KEY        61
 #define FAKEPOD_AUX_UP_KEY     60 // K3 STRAP, active low
 
-// TS3USB3000 SEL: external 10k pull-down selects download while reset.
+// TS3USB3000 SEL: external 10k pulls low (native serial/download); high only during MSC.
 #define FAKEPOD_USB_SELECT     1
 #define FAKEPOD_USB_DOWNLOAD_LEVEL 0
 #define FAKEPOD_USB_DATA_LEVEL     1

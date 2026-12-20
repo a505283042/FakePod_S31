@@ -1437,8 +1437,17 @@ static void usb_tf_runtime_enter_task(void *)
     {
         const esp_err_t service_ret = usb_storage_service_start();
         if (service_ret != ESP_OK) {
-            ESP_LOGE(TAG, "运行时启动USB MSC失败：%s；尝试恢复普通TF挂载",
+            ESP_LOGE(TAG, "运行时启动USB MSC失败：%s",
                 esp_err_to_name(service_ret));
+            if (usb_storage_service_has_raw_owner()) {
+                // Startup rollback did not release the raw owner: never remount VFS.
+                storage_io_finish_usb_handoff(true);
+                storage_exclusive = false;
+                usb_runtime_overlay_set_status("请重启设备", 0xE28A8A);
+                ESP_LOGE(TAG, "MSC启动回滚仍持有TF；继续封锁普通TF访问，请重启");
+                vTaskDelete(nullptr);
+                return;
+            }
             const esp_err_t remount_ret = sdcard_init();
             if (remount_ret != ESP_OK) {
                 ESP_LOGE(TAG, "USB启动失败后TF重新挂载也失败：%s", esp_err_to_name(remount_ret));
@@ -1479,8 +1488,7 @@ fail:
 
 static void usb_tf_storage_enter_click_cb(lv_event_t *event)
 {
-    if (!click_is_valid(event) || g_page != SettingsPage::Connection || g_usb_transition_pending ||
-        usb_storage_service_is_download_mode()) return;
+    if (!click_is_valid(event) || g_page != SettingsPage::Connection || g_usb_transition_pending) return;
     if (!sdcard_is_mounted()) {
         ESP_LOGW(TAG, "TF卡未挂载，不能运行时切换USB MSC");
         return;
@@ -1536,7 +1544,7 @@ static void usb_tf_runtime_return_task(void *)
     usb_runtime_overlay_set_status("恢复存储卡", 0xC7D5E8);
 
     // 正常 V3.5 路径由 MSC owner=APP 自动进入；手动按钮只作为兜底。
-    // 先让 deferred writes 落盘并删除 LUN，再把 USB descriptor 收缩为 CDC-only，
+    // 先让 deferred writes 落盘并删除 LUN，再卸载 TinyUSB 并切回原生串口，
     // 最后把同一张卡交回 FakePod VFS；两个 TF owner 在任何时刻都不会并存。
     const esp_err_t stop_ret = usb_storage_service_stop();
     if (stop_ret != ESP_OK) {
@@ -1629,7 +1637,7 @@ static void usb_tf_runtime_return_task(void *)
     usb_storage_service_finish_runtime_return(true);
     g_usb_transition_pending = false;
     usb_runtime_overlay_destroy();
-    ESP_LOGI(TAG, "USB MSC热归还完成：/sdcard 已恢复，USB=CDC-only，Catalog generation=%lu tracks=%u",
+    ESP_LOGI(TAG, "USB MSC热归还完成：/sdcard 已恢复，USB目标=原生串口，Catalog generation=%lu tracks=%u",
         static_cast<unsigned long>(media_catalog_v2_generation()),
         static_cast<unsigned>(media_library_get_count()));
     vTaskDelete(nullptr);
@@ -2146,33 +2154,12 @@ static void format_nas_catalog_value(char *buffer, size_t buffer_size)
     snprintf(buffer, buffer_size, "点击检查");
 }
 
-static void usb_download_toggle_click_cb(lv_event_t *event)
-{
-    if (!click_is_valid(event) || g_page != SettingsPage::Connection ||
-        g_usb_transition_pending || usb_storage_service_blocks_normal_runtime()) return;
-    const bool download = !usb_storage_service_is_download_mode();
-    const esp_err_t ret = usb_storage_service_set_download_mode(download);
-    if (ret != ESP_OK) {
-        ESP_LOGW(TAG, "USB下载/数据切换失败：%s", esp_err_to_name(ret));
-        if (g_detail_values[0] != nullptr) lv_label_set_text(g_detail_values[0], "切换失败");
-        return;
-    }
-    g_pending_page = SettingsPage::Connection;
-    lv_async_call(show_page_async, nullptr);
-}
-
 static void create_connection_page(const DeviceSettingsSnapshot &settings)
 {
-    const bool download = usb_storage_service_is_download_mode();
-    add_clickable_detail_row(
-        0, "USB下载", download ? "开启" : "关闭",
-        SettingsDetailIcon::Usb, usb_download_toggle_click_cb);
-    if (download) {
-        add_detail_row(1, "TF卡文件管理", "请关闭下载", SettingsDetailIcon::TfFiles, false);
-    } else {
-        add_clickable_detail_row(1, "TF卡文件管理", "进入",
-            SettingsDetailIcon::TfFiles, usb_tf_storage_enter_click_cb);
-    }
+    // Native serial/download is always the normal route, no separate toggle needed.
+    add_detail_row(0, "USB模式", "串口/下载", SettingsDetailIcon::Usb, false);
+    add_clickable_detail_row(1, "TF卡文件管理", "进入",
+        SettingsDetailIcon::TfFiles, usb_tf_storage_enter_click_cb);
     add_clickable_detail_row(2, "蓝牙", settings.ble_enabled ? "已开启" : "已关闭",
         SettingsDetailIcon::Bluetooth, bluetooth_settings_click_cb);
 

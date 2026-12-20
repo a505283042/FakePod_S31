@@ -3,10 +3,10 @@
 #include "esp_err.h"
 
 // Dual-CS43131 board: GPIO1 selects USB Serial/JTAG (low) or OTG data (high).
-// Only the normal boot or Settings UI changes this route; MSC owns TF independently.
-esp_err_t usb_storage_service_init_data_mode();
-esp_err_t usb_storage_service_set_download_mode(bool download);
-bool usb_storage_service_is_download_mode();
+// Normal boot selects serial; only the MSC start/stop lifecycle selects OTG.
+esp_err_t usb_storage_service_init_serial_mode();
+// A failed MSC startup must not remount the VFS while a raw owner remains.
+bool usb_storage_service_has_raw_owner();
 
 // TF 卡 USB MSC 服务：既支持一次性重启维护模式，也支持正常系统运行时安全热接管/热归还。
 // 两条路径都必须保证应用侧 VFS 与 TinyUSB raw block device 不并存。
@@ -31,7 +31,7 @@ void usb_storage_service_finish_runtime_transition();
 
 // 从 MSC 热归还 FakePod。V3.5 正常路径由 owner=APP 自动触发；
 // user_confirmed_eject=true 的手动按钮仅作为异常/兼容兜底。return transition 在
-// MSC+CDC -> CDC-only 重枚举和 /sdcard 重挂载完成前持续阻断正常业务。
+// MSC+CDC -> 原生串口切换和 /sdcard 重挂载完成前持续阻断正常业务。
 bool usb_storage_service_begin_runtime_return(bool user_confirmed_eject);
 void usb_storage_service_cancel_runtime_return();
 void usb_storage_service_finish_runtime_return(bool app_storage_ready);

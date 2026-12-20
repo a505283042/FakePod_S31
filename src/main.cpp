@@ -45,6 +45,13 @@ extern "C" void app_main(void)
     // 临时诊断：关闭全部 ESP-IDF 日志，测试界面切换爆音是否与日志开销有关。
     // esp_log_level_set("*", ESP_LOG_NONE);
 
+    // GPIO1=low before the boot state machine; keep native USB Serial/JTAG.
+    // Boot-only USB maintenance, if requested, uses the same MSC start path.
+    const esp_err_t usb_ret = usb_storage_service_init_serial_mode();
+    if (usb_ret != ESP_OK) {
+        ESP_LOGW(TAG, "USB原生串口路由初始化失败：%s；外部下拉保留下载通道", esp_err_to_name(usb_ret));
+    }
+
     // 初始化启动状态机
     boot_state_init();
 
@@ -71,13 +78,6 @@ extern "C" void app_main(void)
         while (true) {
             vTaskDelay(pdMS_TO_TICKS(1000));
         }
-    }
-
-    // New board defaults to USB OTG data after a successful normal boot.
-    // If its CDC setup fails, retain the hardware download route for recovery.
-    const esp_err_t usb_ret = usb_storage_service_init_data_mode();
-    if (usb_ret != ESP_OK) {
-        ESP_LOGW(TAG, "USB数据模式初始化失败：%s；保留下载通道", esp_err_to_name(usb_ret));
     }
 
     // NORMAL / DEGRADED 的运行期从 IDF main task 迁到显式 6KB Core0/P1 任务。

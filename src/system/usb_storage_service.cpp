@@ -12,7 +12,6 @@
 #include "tinyusb.h"
 #include "tinyusb_default_config.h"
 #include "tinyusb_cdc_acm.h"
-#include "tinyusb_console.h"
 #include "tinyusb_msc.h"
 #include "tusb.h"
 
@@ -22,24 +21,17 @@ namespace {
 
 static const char *TAG = "USB存储";
 
-enum class TinyUsbProfile : uint8_t {
-    None = 0,
-    CompositeMscCdc,
-    CdcOnly,
-};
-
 static sdmmc_card_t *g_card = nullptr;
 static sdmmc_host_t g_host = {};
 static bool g_host_initialized = false;
 static tinyusb_msc_storage_handle_t g_storage = nullptr;
 static bool g_tinyusb_installed = false;
-static TinyUsbProfile g_tinyusb_profile = TinyUsbProfile::None;
 static bool g_cdc_initialized = false;
-static bool g_console_redirected = false;
 static bool g_active = false;
-// The board pulls SEL low until firmware explicitly selects the data port.
+// R7 keeps SEL low during reset; only an active MSC session needs USB OTG.
 static bool g_selector_initialized = false;
-static bool g_download_mode = true;
+static bool g_data_route = false;
+static constexpr uint32_t kUsbDisconnectMs = 120U;
 static volatile bool g_runtime_transitioning = false;
 static volatile bool g_host_seen = false;
 static volatile bool g_host_attached = false;
@@ -47,38 +39,6 @@ static volatile bool g_host_ejected = false;
 static volatile bool g_auto_return_requested = false;
 static TickType_t g_service_start_tick = 0;
 static TickType_t g_host_release_tick = 0;
-
-// V3.5: MSC 退出后仍留在 USB-OTG/TinyUSB，不再尝试回切内建 USB Serial/JTAG。
-// 重新枚举时使用 CDC-only configuration descriptor，把 Windows 中残留的灰色磁盘接口彻底移除。
-// CDC 保持 interface 0/1 和原默认端点 0x81/0x02/0x82，尽量让 Windows 沿用原 COM 号。
-enum : uint8_t {
-    kCdcControlInterface = 0,
-    kCdcDataInterface,
-    kCdcInterfaceCount,
-};
-
-static constexpr uint16_t kCdcOnlyConfigLen = TUD_CONFIG_DESC_LEN + TUD_CDC_DESC_LEN;
-static const uint8_t k_cdc_only_fs_descriptor[] = {
-    TUD_CONFIG_DESCRIPTOR(
-        1,
-        kCdcInterfaceCount,
-        0,
-        kCdcOnlyConfigLen,
-        0,
-        100),
-    TUD_CDC_DESCRIPTOR(
-        kCdcControlInterface,
-        4,
-        0x81,
-        8,
-        0x02,
-        0x82,
-        64),
-};
-
-static_assert(
-    sizeof(k_cdc_only_fs_descriptor) == kCdcOnlyConfigLen,
-    "CDC-only USB descriptor length mismatch");
 
 static void raw_sd_cleanup()
 {
@@ -208,7 +168,7 @@ static void storage_event_cb(
     }
 }
 
-static esp_err_t ensure_tinyusb_cdc_console()
+static esp_err_t ensure_tinyusb_cdc()
 {
     if (!g_tinyusb_installed) return ESP_ERR_INVALID_STATE;
 
@@ -224,43 +184,43 @@ static esp_err_t ensure_tinyusb_cdc_console()
         g_cdc_initialized = true;
     }
 
-    if (!g_console_redirected) {
-        const esp_err_t console_ret = tinyusb_console_init(TINYUSB_CDC_ACM_0);
-        if (console_ret != ESP_OK) {
-            ESP_LOGE(TAG, "TinyUSB CDC控制台重定向失败：%s", esp_err_to_name(console_ret));
-            return console_ret;
-        }
-        g_console_redirected = true;
-    }
-
+    // Keep the native ESP-IDF console untouched. esp_tinyusb 3.0.1
+    // tinyusb_console_deinit() reopens /dev/uart/<n>, not the USB Serial/JTAG VFS.
+    // Redirecting stdio during MSC could permanently lose native serial logging.
     return ESP_OK;
 }
 
-static esp_err_t set_selector(bool download)
+static esp_err_t set_data_route(bool data)
 {
     const gpio_num_t pin = static_cast<gpio_num_t>(FAKEPOD_USB_SELECT);
     if (!g_selector_initialized) {
+        // Preload the low output latch before enabling push-pull output.
+        esp_err_t ret = gpio_set_level(pin, FAKEPOD_USB_DOWNLOAD_LEVEL);
+        if (ret != ESP_OK) return ret;
         gpio_config_t cfg = {};
         cfg.pin_bit_mask = 1ULL << FAKEPOD_USB_SELECT;
         cfg.mode = GPIO_MODE_OUTPUT;
-        cfg.pull_down_en = GPIO_PULLDOWN_ENABLE;
-        const esp_err_t ret = gpio_config(&cfg);
+        cfg.pull_up_en = GPIO_PULLUP_DISABLE;
+        cfg.pull_down_en = GPIO_PULLDOWN_DISABLE; // R7 = 10k external pull-down
+        ret = gpio_config(&cfg);
         if (ret != ESP_OK) return ret;
         g_selector_initialized = true;
     }
-    const esp_err_t ret = gpio_set_level(pin, download ? FAKEPOD_USB_DOWNLOAD_LEVEL : FAKEPOD_USB_DATA_LEVEL);
-    if (ret == ESP_OK) g_download_mode = download;
+    const int level = data ? FAKEPOD_USB_DATA_LEVEL : FAKEPOD_USB_DOWNLOAD_LEVEL;
+    const esp_err_t ret = gpio_set_level(pin, level);
+    if (ret == ESP_OK) {
+        g_data_route = data;
+        ESP_LOGI(TAG, "GPIO%d=%d USB路由=%s", FAKEPOD_USB_SELECT, level,
+            data ? "OTG MSC" : "原生USB Serial/JTAG");
+    } else {
+        ESP_LOGE(TAG, "GPIO%d USB路由切换失败：%s", FAKEPOD_USB_SELECT, esp_err_to_name(ret));
+    }
     return ret;
 }
 
 static esp_err_t uninstall_tinyusb_profile()
 {
     if (!g_tinyusb_installed) return ESP_OK;
-    if (g_console_redirected) {
-        const esp_err_t ret = tinyusb_console_deinit(TINYUSB_CDC_ACM_0);
-        if (ret != ESP_OK) return ret;
-        g_console_redirected = false;
-    }
     if (g_cdc_initialized) {
         const esp_err_t ret = tinyusb_cdcacm_deinit(TINYUSB_CDC_ACM_0);
         if (ret != ESP_OK) return ret;
@@ -269,46 +229,37 @@ static esp_err_t uninstall_tinyusb_profile()
     const esp_err_t ret = tinyusb_driver_uninstall();
     if (ret != ESP_OK) return ret;
     g_tinyusb_installed = false;
-    g_tinyusb_profile = TinyUsbProfile::None;
     return ESP_OK;
 }
 
-static esp_err_t reinstall_tinyusb_profile(TinyUsbProfile target_profile)
+static esp_err_t install_tinyusb_msc()
 {
-    if (target_profile == TinyUsbProfile::None) return ESP_ERR_INVALID_ARG;
-    if (g_tinyusb_installed) {
-        const esp_err_t ret = uninstall_tinyusb_profile();
-        if (ret != ESP_OK) return ret;
-        // Give the host a clear disconnect window for descriptor changes.
-        vTaskDelay(pdMS_TO_TICKS(120));
-    }
-
+    if (g_tinyusb_installed) return ESP_ERR_INVALID_STATE;
     tinyusb_config_t tusb_cfg = TINYUSB_DEFAULT_CONFIG(tinyusb_device_event_cb);
-    if (target_profile == TinyUsbProfile::CdcOnly) {
-        tusb_cfg.descriptor.full_speed_config = k_cdc_only_fs_descriptor;
-    }
-
     esp_err_t ret = tinyusb_driver_install(&tusb_cfg);
     if (ret != ESP_OK) {
-        ESP_LOGE(TAG, "TinyUSB %s安装失败：%s",
-            target_profile == TinyUsbProfile::CdcOnly ? "CDC-only" : "MSC+CDC",
-            esp_err_to_name(ret));
+        ESP_LOGE(TAG, "TinyUSB MSC+CDC安装失败：%s", esp_err_to_name(ret));
         return ret;
     }
     g_tinyusb_installed = true;
-    g_tinyusb_profile = target_profile;
+    return ensure_tinyusb_cdc();
+}
 
-    ret = ensure_tinyusb_cdc_console();
-    if (ret != ESP_OK) {
-        ESP_LOGE(TAG, "TinyUSB %s控制台建立失败：%s",
-            target_profile == TinyUsbProfile::CdcOnly ? "CDC-only" : "MSC+CDC",
-            esp_err_to_name(ret));
-        return ret;
+// Call only after MSC storage/LUN is removed (or before exposing it to the host).
+// Keep SEL at OTG while disconnecting, so the host observes a real detach before
+// seeing the original USB Serial/JTAG pull-up on the other physical port.
+static esp_err_t restore_serial_route()
+{
+    const bool was_data = g_data_route;
+    if (g_tinyusb_installed) (void)tud_disconnect();
+    const esp_err_t usb_ret = uninstall_tinyusb_profile();
+    if (was_data) vTaskDelay(pdMS_TO_TICKS(kUsbDisconnectMs));
+    const esp_err_t sel_ret = set_data_route(false);
+    if (usb_ret != ESP_OK) {
+        ESP_LOGE(TAG, "TinyUSB卸载失败：%s；TF已释放，串口异常时请重启",
+            esp_err_to_name(usb_ret));
     }
-
-    ESP_LOGI(TAG, "USB已重枚举为%s",
-        target_profile == TinyUsbProfile::CdcOnly ? "CDC-only（无磁盘接口）" : "MSC+CDC");
-    return ESP_OK;
+    return sel_ret != ESP_OK ? sel_ret : usb_ret;
 }
 
 static esp_err_t delete_storage_after_host_release()
@@ -334,67 +285,36 @@ static esp_err_t delete_storage_after_host_release()
 
 } // namespace
 
-bool usb_storage_service_is_download_mode()
+esp_err_t usb_storage_service_init_serial_mode()
 {
-    return g_download_mode;
-}
-
-esp_err_t usb_storage_service_set_download_mode(bool download)
-{
-    // Never disconnect the host while the TF card has been handed off,
-    // including the interval during which MSC is being prepared/returned.
-    if (g_active || g_runtime_transitioning || g_storage || g_card || g_host_initialized)
+    // Normal runtime uses the native USB Serial/JTAG port, not TinyUSB CDC-only.
+    if (g_active || g_runtime_transitioning || usb_storage_service_has_raw_owner())
         return ESP_ERR_INVALID_STATE;
-
-    if (download) {
-        const esp_err_t ret = uninstall_tinyusb_profile();
-        if (ret != ESP_OK) return ret;
-        return set_selector(true);
-    }
-
-    if (!g_selector_initialized) {
-        const esp_err_t ret = set_selector(true);
-        if (ret != ESP_OK) return ret;
-    }
-    if (!g_tinyusb_installed || g_tinyusb_profile != TinyUsbProfile::CdcOnly) {
-        const esp_err_t ret = reinstall_tinyusb_profile(TinyUsbProfile::CdcOnly);
-        if (ret != ESP_OK) {
-            (void)uninstall_tinyusb_profile();
-            (void)set_selector(true);
-            return ret;
-        }
-    } else {
-        const esp_err_t ret = ensure_tinyusb_cdc_console();
-        if (ret != ESP_OK) return ret;
-    }
-    const esp_err_t ret = set_selector(false);
-    if (ret != ESP_OK) (void)uninstall_tinyusb_profile();
-    return ret;
+    return set_data_route(false);
 }
 
-esp_err_t usb_storage_service_init_data_mode()
+bool usb_storage_service_has_raw_owner()
 {
-    return usb_storage_service_set_download_mode(false);
+    return g_storage != nullptr || g_card != nullptr || g_host_initialized;
 }
 
 esp_err_t usb_storage_service_start()
 {
     if (g_active) return ESP_OK;
-    // Legacy boot-only MSC entry: normal runtime explicitly chooses the route.
-    if (!g_selector_initialized) {
-        const esp_err_t ret = usb_storage_service_init_data_mode();
-        if (ret != ESP_OK) return ret;
-    }
-    if (g_download_mode) return ESP_ERR_INVALID_STATE;
+    if (usb_storage_service_has_raw_owner()) return ESP_ERR_INVALID_STATE;
+    // The runtime transition gate may already be held by the caller. It is
+    // expected, not an error. Keep the physical download port until MSC is ready.
+    esp_err_t ret = restore_serial_route();
+    if (ret != ESP_OK) return ret;
 
     g_host_seen = false;
     g_host_attached = false;
     g_host_ejected = false;
     g_auto_return_requested = false;
-    g_service_start_tick = xTaskGetTickCount();
+    g_service_start_tick = 0;
     g_host_release_tick = 0;
 
-    esp_err_t ret = raw_sd_init();
+    ret = raw_sd_init();
     if (ret != ESP_OK) return ret;
 
     tinyusb_msc_storage_config_t storage_cfg = {};
@@ -409,54 +329,62 @@ esp_err_t usb_storage_service_start()
     ret = tinyusb_msc_new_storage_sdmmc(&storage_cfg, &g_storage);
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "创建SDMMC MSC存储失败：%s", esp_err_to_name(ret));
-        raw_sd_cleanup();
-        return ret;
+        goto fail;
     }
 
     ret = tinyusb_msc_set_storage_callback(storage_event_cb, nullptr);
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "注册MSC存储回调失败：%s", esp_err_to_name(ret));
-        (void)tinyusb_msc_delete_storage(g_storage);
-        g_storage = nullptr;
-        raw_sd_cleanup();
-        return ret;
+        goto fail;
     }
 
-    if (!g_tinyusb_installed || g_tinyusb_profile != TinyUsbProfile::CompositeMscCdc) {
-        // 首次进入时从内建 USB Serial/JTAG 切到 TinyUSB；后续再次进入时从
-        // CDC-only 重新枚举回 MSC+CDC，让同一个 TF 文件管理流程可以反复使用。
-        ret = reinstall_tinyusb_profile(TinyUsbProfile::CompositeMscCdc);
-        if (ret != ESP_OK) {
-            ESP_LOGE(TAG, "TinyUSB MSC+CDC建立失败：%s", esp_err_to_name(ret));
-            (void)tinyusb_msc_delete_storage(g_storage);
-            g_storage = nullptr;
-            raw_sd_cleanup();
+    ret = install_tinyusb_msc();
+    if (ret != ESP_OK) goto fail;
+
+    // OTG is initialized behind the disconnected physical route. Deassert its
+    // pull-up BEFORE moving SEL, then wait for the host to observe the detach.
+    if (!tud_disconnect()) {
+        ret = ESP_FAIL;
+        goto fail;
+    }
+    ret = set_data_route(true);
+    if (ret != ESP_OK) goto fail;
+    vTaskDelay(pdMS_TO_TICKS(kUsbDisconnectMs));
+
+    // Ignore descriptor/driver setup events before the actual host connection.
+    g_host_seen = false;
+    g_host_attached = false;
+    g_host_ejected = false;
+    g_auto_return_requested = false;
+    g_host_release_tick = 0;
+    g_service_start_tick = xTaskGetTickCount();
+    g_active = true;
+    if (!tud_connect()) {
+        g_active = false;
+        ret = ESP_FAIL;
+        goto fail;
+    }
+    ESP_LOGI(TAG, "FakePod USB服务已启动：GPIO1=高，TF=MSC；原生控制台保持不变");
+    return ESP_OK;
+
+fail:
+    // No successful OTG connection yet. Never free a retained MSC storage
+    // object or allow the app to remount TF when delete_storage fails.
+    {
+        const esp_err_t cleanup_ret = delete_storage_after_host_release();
+        if (cleanup_ret != ESP_OK) {
+            ESP_LOGE(TAG, "USB启动回滚未能释放MSC storage；保留TF独占，请重启");
             return ret;
         }
-    }
-
-    // reinstall_tinyusb_profile() 已保证 CDC console 在线；保留一次幂等检查，
-    // 兼容未来从已安装 composite profile 直接建立新的 MSC storage。
-    ret = ensure_tinyusb_cdc_console();
-    if (ret != ESP_OK) {
-        ESP_LOGE(TAG, "TinyUSB CDC控制台建立失败：%s", esp_err_to_name(ret));
-        (void)tinyusb_msc_delete_storage(g_storage);
-        g_storage = nullptr;
         raw_sd_cleanup();
-        return ret;
+        (void)restore_serial_route();
     }
-
-    g_active = true;
-    ESP_LOGI(TAG, "FakePod USB服务已启动：TF=MSC，日志串口=TinyUSB CDC；应用侧不会挂载/访问TF卡");
-    return ESP_OK;
+    return ret;
 }
 
 esp_err_t usb_storage_service_stop()
 {
-    if (!g_active && g_storage == nullptr && g_card == nullptr && !g_host_initialized) {
-        // CDC-only profile 可以跨 MSC 会话常驻；它不属于“MSC仍需停止”的条件。
-        return ESP_OK;
-    }
+    if (!g_active && !usb_storage_service_has_raw_owner()) return ESP_OK;
 
     esp_err_t ret = delete_storage_after_host_release();
     if (ret != ESP_OK) return ret;
@@ -466,13 +394,13 @@ esp_err_t usb_storage_service_stop()
     g_active = false;
     g_auto_return_requested = false;
 
-    // V3.5：仍留在 TinyUSB/USB-OTG，但从 MSC+CDC 重新枚举成 CDC-only。
-    // 这不会回切 USB Serial/JTAG；只会让 COM 短暂断开后重新出现，同时灰色盘符消失。
-    const esp_err_t usb_ret = reinstall_tinyusb_profile(TinyUsbProfile::CdcOnly);
+    // The LUN has been safely removed. Tear down TinyUSB and restore the
+    // native USB Serial/JTAG port; never keep an idle CDC-only profile.
+    const esp_err_t usb_ret = restore_serial_route();
     if (usb_ret != ESP_OK) {
-        // TF owner 已经安全释放，不能把失败伪装成“MSC仍活动”。允许上层继续恢复 /sdcard；
-        // 串口若未重新枚举，下一次整机重启仍可恢复正常 USB Serial/JTAG。
-        ESP_LOGE(TAG, "CDC-only重枚举失败：%s；TF仍可归还FakePod，串口需重启恢复",
+        // TF ownership is already released. Do not block VFS recovery just
+        // because the USB serial route/driver failed to recover.
+        ESP_LOGE(TAG, "原生串口恢复失败：%s；TF仍可归还FakePod，串口异常时请重启",
             esp_err_to_name(usb_ret));
     }
 
@@ -481,7 +409,7 @@ esp_err_t usb_storage_service_stop()
     g_host_ejected = false;
     g_service_start_tick = 0;
     g_host_release_tick = 0;
-    ESP_LOGI(TAG, "USB MSC服务已停止：raw SDMMC已释放，USB目标=CDC-only，等待普通VFS重新挂载");
+    ESP_LOGI(TAG, "USB MSC服务已停止：raw SDMMC已释放，等待普通VFS重新挂载");
     return ESP_OK;
 }
 
@@ -516,14 +444,14 @@ bool usb_storage_service_host_safe_to_return()
 
 bool usb_storage_service_begin_runtime_transition()
 {
-    if (g_active || g_runtime_transitioning || g_download_mode) return false;
+    if (g_active || g_runtime_transitioning || usb_storage_service_has_raw_owner()) return false;
     g_runtime_transitioning = true;
     return true;
 }
 
 void usb_storage_service_cancel_runtime_transition()
 {
-    if (!g_active) g_runtime_transitioning = false;
+    if (!g_active && !usb_storage_service_has_raw_owner()) g_runtime_transitioning = false;
 }
 
 void usb_storage_service_finish_runtime_transition()
@@ -563,5 +491,5 @@ void usb_storage_service_finish_runtime_return(bool app_storage_ready)
 
 bool usb_storage_service_blocks_normal_runtime()
 {
-    return g_runtime_transitioning || g_active;
+    return g_runtime_transitioning || g_active || usb_storage_service_has_raw_owner();
 }

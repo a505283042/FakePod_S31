@@ -4,7 +4,7 @@
 
 以 460×460 AMOLED 圆角屏为核心，全部操作围绕触摸、三个实体键、体感手势完成。
 
-固件版本单一入口见 [src/system/app_build_info.h](src/system/app_build_info.h)，当前为 **R149.3-DUAL.2**。
+固件版本单一入口见 [src/system/app_build_info.h](src/system/app_build_info.h)，当前为 **R149.3-DUAL.3**。
 
 ---
 
@@ -65,7 +65,7 @@
 | 电源管理 | AXP2101，I²C0（`0x34`）；电源键直连 PWRKEY，电池采集内置 |
 | RTC | PCF85063，I²C0（`0x51`） |
 | 存储 | TF 卡，SDMMC 4-bit |
-| USB | GPIO1 选择下载/数据，默认数据模式；TinyUSB MSC（TF 卡）+ CDC（日志） |
+| USB | GPIO1 默认低电平原生串口/下载；仅 TF 文件管理拉高并启用 TinyUSB MSC+CDC（不重定向原生控制台），安全退出后恢复串口 |
 | 麦克风 | PDM，I²S0 |
 
 ## 引脚速查
