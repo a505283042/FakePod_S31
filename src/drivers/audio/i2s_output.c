@@ -57,11 +57,28 @@ static bool i2s_output_should_use_apll(uint32_t sample_rate_hz, uint32_t *xtal_h
     return (double)xtal_hz <= (double)mclk_hz * 1.99;
 }
 
+// Preserve the handle on cleanup failure: never start another channel over
+// an unreleased one or treat a cleanup error as a recoverable DMA allocation error.
+static esp_err_t i2s_output_cleanup_failed_start(esp_err_t original_error)
+{
+    if (g_tx == NULL) return original_error;
+    const esp_err_t cleanup = i2s_del_channel(g_tx);
+    if (cleanup != ESP_OK) {
+        ESP_LOGE(TAG, "I2S_TX_CLEANUP_FAILED: start=%s cleanup=%s",
+            esp_err_to_name(original_error), esp_err_to_name(cleanup));
+        return ESP_ERR_INVALID_STATE;
+    }
+    g_tx = NULL;
+    return original_error;
+}
+
 static esp_err_t i2s_output_create_channel(uint32_t sample_rate_hz, uint8_t dma_desc_override)
 {
     if (g_started) {
         return g_sample_rate_hz == sample_rate_hz ? ESP_OK : ESP_ERR_INVALID_STATE;
     }
+    // A prior failed cleanup must be resolved before any new channel creation.
+    if (g_tx != NULL) return ESP_ERR_INVALID_STATE;
     AudioRateProfile rate_profile = {0};
     if (!audio_rate_profile_get(sample_rate_hz, &rate_profile)) {
         return ESP_ERR_NOT_SUPPORTED;
@@ -84,7 +101,7 @@ static esp_err_t i2s_output_create_channel(uint32_t sample_rate_hz, uint8_t dma_
     esp_err_t ret = i2s_new_channel(&chan_cfg, &g_tx, NULL);
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "创建 I2S TX 通道失败：%s", esp_err_to_name(ret));
-        return ret;
+        return i2s_output_cleanup_failed_start(ret);
     }
 
     i2s_std_config_t std_cfg = {
@@ -119,17 +136,13 @@ static esp_err_t i2s_output_create_channel(uint32_t sample_rate_hz, uint8_t dma_
     ret = i2s_channel_init_std_mode(g_tx, &std_cfg);
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "初始化 I2S 标准模式失败：%s", esp_err_to_name(ret));
-        i2s_del_channel(g_tx);
-        g_tx = NULL;
-        return ret;
+        return i2s_output_cleanup_failed_start(ret);
     }
 
     ret = i2s_channel_enable(g_tx);
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "启用 I2S TX 失败：%s", esp_err_to_name(ret));
-        i2s_del_channel(g_tx);
-        g_tx = NULL;
-        return ret;
+        return i2s_output_cleanup_failed_start(ret);
     }
 
 #if APP_DIAG_PCM_FEED
@@ -245,10 +258,43 @@ esp_err_t i2s_output_stream_start_32bit(uint32_t sample_rate_hz)
     if (!audio_rate_profile_get(sample_rate_hz, &rate_profile)) {
         return ESP_ERR_NOT_SUPPORTED;
     }
-    ESP_LOGI(TAG, "Music I2S DMA档：desc=%u frames=%u",
-        (unsigned)rate_profile.i2s_dma_desc_num,
-        (unsigned)I2S_DMA_FRAME_NUM);
-    return i2s_output_create_channel(sample_rate_hz, 0U);
+    // Do not report a new DMA depth for an already running channel.
+    if (g_started) return i2s_output_create_channel(sample_rate_hz, 0U);
+
+    const uint32_t dma_caps = MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL;
+    // Only normal 96kHz Music gets this recovery path. Try its original 26
+    // descriptor profile first; only an actual ESP_ERR_NO_MEM permits a lower
+    // depth. Do not reduce sample rate, channels, slot width or DAC settings.
+    const uint8_t fallback_desc[] = {20U, 18U};
+    esp_err_t ret = ESP_ERR_NO_MEM;
+    const unsigned attempt_count = sample_rate_hz == 96000U
+        ? 1U + sizeof(fallback_desc) / sizeof(fallback_desc[0]) : 1U;
+    for (unsigned attempt = 0U; attempt < attempt_count; ++attempt) {
+        const uint8_t desc = attempt == 0U
+            ? rate_profile.i2s_dma_desc_num : fallback_desc[attempt - 1U];
+        const size_t pcm_bytes = (size_t)desc * I2S_DMA_FRAME_NUM * 2U * sizeof(uint32_t);
+        ESP_LOGI(TAG,
+            "Music I2S DMA档：desc=%u frames=%u rate=%lu pcm_bytes=%u DMA_free=%u largest=%u",
+            (unsigned)desc, (unsigned)I2S_DMA_FRAME_NUM, (unsigned long)sample_rate_hz,
+            (unsigned)pcm_bytes, (unsigned)heap_caps_get_free_size(dma_caps),
+            (unsigned)heap_caps_get_largest_free_block(dma_caps));
+        ret = i2s_output_create_channel(sample_rate_hz, desc);
+        if (ret == ESP_OK) {
+            ESP_LOGI(TAG, "I2S_MUSIC_DMA: ready rate=%lu requested=%u actual=%u runway=%lums DMA_free=%u largest=%u",
+                (unsigned long)sample_rate_hz, (unsigned)rate_profile.i2s_dma_desc_num,
+                (unsigned)desc,
+                (unsigned long)((uint64_t)desc * I2S_DMA_FRAME_NUM * 1000U / sample_rate_hz),
+                (unsigned)heap_caps_get_free_size(dma_caps),
+                (unsigned)heap_caps_get_largest_free_block(dma_caps));
+            return ESP_OK;
+        }
+        ESP_LOGW(TAG, "I2S_MUSIC_DMA: failed rate=%lu desc=%u err=%s DMA_free=%u largest=%u",
+            (unsigned long)sample_rate_hz, (unsigned)desc, esp_err_to_name(ret),
+            (unsigned)heap_caps_get_free_size(dma_caps),
+            (unsigned)heap_caps_get_largest_free_block(dma_caps));
+        if (ret != ESP_ERR_NO_MEM || g_tx != NULL) return ret;
+    }
+    return ret;
 }
 
 // Phone A2DP Sink -> CS43131. AudioTask exclusively owns this I2S channel.
@@ -403,13 +449,20 @@ esp_err_t i2s_output_stop(void)
         return ESP_OK;
     }
 
-    esp_err_t ret = i2s_channel_disable(g_tx);
-    if (ret != ESP_OK) {
-        ESP_LOGE(TAG, "关闭 I2S TX 通道失败：%s", esp_err_to_name(ret));
-        return ret;
+    // READY/REGISTERED channels from a failed start can be deleted directly.
+    // After disabling, mark not started even if deletion fails, so a later
+    // stop can retry deletion without trying to disable it a second time.
+    if (g_started) {
+        const esp_err_t disabled = i2s_channel_disable(g_tx);
+        if (disabled != ESP_OK) {
+            ESP_LOGE(TAG, "关闭 I2S TX 通道失败：%s", esp_err_to_name(disabled));
+            return disabled;
+        }
+        g_started = false;
+        g_sample_rate_hz = 0;
     }
 
-    ret = i2s_del_channel(g_tx);
+    const esp_err_t ret = i2s_del_channel(g_tx);
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "删除 I2S TX 通道失败：%s", esp_err_to_name(ret));
         return ret;

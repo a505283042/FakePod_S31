@@ -606,7 +606,10 @@ static bool g_pipeline_asp_enabled = false;
 static bool g_pipeline_headphone_enabled = false;
 static int32_t g_pcm_block[AUDIO_STREAM_FRAMES * 2] = {};
 // Only AudioTask owns this state. Keep source PCM intact for FFT and Bluetooth.
-static int32_t g_reference_pcm_block[AUDIO_STREAM_FRAMES * 2] = {};
+// Lazily allocate once in PSRAM before wired playback. i2s_channel_write copies
+// source bytes into the driver's DMA buffers; the source itself need not be DMA-capable.
+static int32_t *g_reference_pcm_block = nullptr;
+static constexpr size_t kReferencePcmBytes = AUDIO_STREAM_FRAMES * 2U * sizeof(int32_t);
 static reference_dac::VolumePlan g_reference_plan = reference_dac::plan(35);
 static uint8_t g_reference_steps = 0;
 static float g_reference_gain = 1.f;
@@ -1462,7 +1465,8 @@ static esp_err_t reference_set_target(uint8_t percent, uint8_t compensation)
 
 static esp_err_t reference_write_pcm32(const int32_t *pcm, size_t frames, uint32_t timeout)
 {
-    if (!g_reference_valid) return ESP_ERR_INVALID_STATE;
+    if (!g_reference_valid || g_reference_pcm_block == nullptr) return ESP_ERR_INVALID_STATE;
+    if (pcm == nullptr || frames == 0U) return ESP_ERR_INVALID_ARG;
     if (frames > AUDIO_STREAM_FRAMES) return ESP_ERR_INVALID_SIZE;
     const uint8_t next = reference_dac::next_step(g_reference_steps, g_reference_plan.steps);
     if (next != g_reference_steps) {
@@ -1626,10 +1630,10 @@ static esp_err_t audio_task_power_down_output_hardware(const char *owner)
         g_pipeline_asp_enabled = false;
     }
 
-    if (g_pipeline_i2s_started || i2s_output_is_started()) {
-        audio_task_remember_first_error(i2s_output_stop(), &first_error);
-        g_pipeline_i2s_started = false;
-    }
+    // stop is idempotent, including a REGISTERED/READY channel retained after
+    // a failed start/delete. Such a handle is not reported as "started".
+    audio_task_remember_first_error(i2s_output_stop(), &first_error);
+    g_pipeline_i2s_started = false;
 
     g_pcm_unmute_pending = false;
     audio_task_reset_pcm_fade_in();
@@ -1841,6 +1845,21 @@ static esp_err_t audio_task_start_output_hardware(
     bool bt_sink_i2s_profile = false)
 {
     if (sample_rate_hz == 0U || channels == 0U) return ESP_ERR_INVALID_ARG;
+    // AudioTask owns the single wired render scratch for the lifetime of the
+    // service, not per track. Never fall back to internal RAM or allocate on
+    // the PCM hot path; BT-only playback does not need this scratch.
+    if (g_reference_pcm_block == nullptr) {
+        g_reference_pcm_block = static_cast<int32_t *>(
+            heap_caps_malloc(kReferencePcmBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+        if (g_reference_pcm_block == nullptr) {
+            ESP_LOGE(TAG, "参考DAC PCM暂存区申请PSRAM失败：bytes=%u",
+                static_cast<unsigned>(kReferencePcmBytes));
+            return ESP_ERR_NO_MEM;
+        }
+        ESP_LOGI(TAG, "REFERENCE_PCM_SCRATCH: PSRAM bytes=%u DMA_free=%u",
+            static_cast<unsigned>(kReferencePcmBytes),
+            static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL)));
+    }
     const char *label = owner != nullptr ? owner : "PCM";
     if (owner != nullptr && strcmp(owner, "Music") == 0) {
         audio_task_reset_music_last_pcm();
