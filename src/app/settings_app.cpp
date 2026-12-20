@@ -3009,10 +3009,16 @@ static void create_system_page(const DeviceSettingsSnapshot &settings)
            (clock.dac_clock_pending ? "PLL(待切)" : "PLL自动"));
     add_clickable_detail_row(8, "DAC时钟", clock_label,
         SettingsDetailIcon::AudioOutput, dac_clock_click_cb);
+    const bool line_direct_active = settings.audio_output_mode == DeviceAudioOutputMode::LineDirect;
+    const bool line_direct_available = line_direct_active ||
+        settings.audio_output_mode == DeviceAudioOutputMode::LineOut;
     g_line_direct_value = add_clickable_detail_row(9, "直通(仅线路)",
-        settings.audio_output_mode == DeviceAudioOutputMode::LineDirect ? "退出0dB" :
-        settings.audio_output_mode == DeviceAudioOutputMode::LineOut ? "确认开启" : "先选线路可调",
+        line_direct_active ? "退出0dB" :
+        line_direct_available ? "确认开启" : "先选线路可调",
         SettingsDetailIcon::AudioOutput, line_direct_click_cb);
+    if (!line_direct_available && g_line_direct_value != nullptr) {
+        lv_obj_set_style_text_color(g_line_direct_value, lv_color_hex(kMutedRgb), 0);
+    }
 }
 
 static void create_about_page()
