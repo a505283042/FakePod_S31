@@ -31,13 +31,17 @@ inline void *lv_event_get_user_data(lv_event_t *e) { return e->data; }
 inline lv_layer_t *lv_event_get_layer(lv_event_t *e) { return e->layer; }
 inline int lv_area_get_width(const lv_area_t *a) { return a->x2-a->x1+1; }
 inline int lv_area_get_height(const lv_area_t *a) { return a->y2-a->y1+1; }
+inline void lv_draw_label_dsc_init(lv_draw_label_dsc_t *d) { *d={}; }
+inline lv_color_t lv_color_hex(uint32_t c) {return c;}
+void lv_draw_label(lv_layer_t*,const lv_draw_label_dsc_t*,const lv_area_t*);
+'''
+area_private = r'''
+#pragma once
+#include "lvgl.h"
 inline bool lv_area_intersect(lv_area_t *o,const lv_area_t *a,const lv_area_t *b) {
     *o={std::max(a->x1,b->x1),std::max(a->y1,b->y1),std::min(a->x2,b->x2),std::min(a->y2,b->y2)};
     return o->x1<=o->x2 && o->y1<=o->y2;
 }
-inline void lv_draw_label_dsc_init(lv_draw_label_dsc_t *d) { *d={}; }
-inline lv_color_t lv_color_hex(uint32_t c) {return c;}
-void lv_draw_label(lv_layer_t*,const lv_draw_label_dsc_t*,const lv_area_t*);
 '''
 test = r'''
 #include <cassert>
@@ -86,8 +90,9 @@ int main() {
 '''
 with tempfile.TemporaryDirectory() as directory:
     p = Path(directory)
-    (p/"font").mkdir(); (p/"freertos").mkdir()
+    (p/"font").mkdir(); (p/"freertos").mkdir(); (p/"misc").mkdir()
     (p/"lvgl.h").write_text(lvgl)
+    (p/"misc/lv_area_private.h").write_text(area_private)
     (p/"font/font_manager.h").write_text('#pragma once\n#include "lvgl.h"\ninline const lv_font_t *font_manager_get_ui_font(){return &test_font;}\n')
     (p/"freertos/FreeRTOS.h").write_text("#pragma once\nusing TickType_t=unsigned;\n")
     (p/"esp_err.h").write_text("#pragma once\nusing esp_err_t=int;\n#define ESP_OK 0\n")

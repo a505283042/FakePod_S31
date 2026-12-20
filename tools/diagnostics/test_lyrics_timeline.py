@@ -58,6 +58,19 @@ static LyricsWindowLine at(const LyricsDocument &d, uint32_t i, uint64_t ms) {
     lyrics_project_words(d, lyrics_group_row(d,i), ms, &line);
     return line;
 }
+static LyricsDocument parse_sub(std::string s, LyricsFormat fmt) {
+    LyricsDocument d={};
+    assert(lyrics_parse_lrc(s.data(),s.size(),&d,fmt)==ESP_OK);
+    return d;
+}
+static LyricsWindowLine current_sub(const LyricsDocument &d,uint64_t pos) {
+    LyricsWindowSnapshot snap={};
+    lyrics_build_window(d,pos,LyricsDisplayMode::Original,LYRICS_USE_DISPLAY_MODE,&snap,nullptr);
+    return snap.lines[2];
+}
+static const char *ass_header="[Script Info]\nTitle: test\n[Events]\n"
+    "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n";
+
 int main() {
     {
         auto d = parse("[offset:100]\n[00:12.00][00:20.000]hello &amp; world\n[00:10.00]先\n");
@@ -265,6 +278,92 @@ int main() {
         assert(!extra.lines && !extra.text_pool && !d.translation);
         assert(!strcmp(text(d,0),"A"));
         release(d); puts("PASS optional language ownership allocation failure preserves primary");
+    }
+
+    {
+        auto d=parse_sub("1\r\n00:00:01,000 --> 00:00:03,500 X1:0 X2:20\r\n<i>Hello &amp; world</i>\r\n第二行<br>尾\r\n\r\n"
+            "2\r\n00:00:05,000 --> 00:00:06,030\r\nNext\r\n",LyricsFormat::Srt);
+        assert(d.line_count==2 && d.explicit_gaps && d.word_count==0);
+        assert(!strcmp(text(d,0),"Hello & world 第二行 尾"));
+        assert(!current_sub(d,999).valid);
+        auto cur=current_sub(d,1000);
+        assert(cur.valid && cur.current && cur.end_ms==3500 && cur.has_explicit_end);
+        assert(!current_sub(d,3500).valid && !current_sub(d,4999).valid);
+        assert(current_sub(d,5000).current && !strcmp(current_sub(d,5000).text,"Next"));
+        assert(!current_sub(d,6030).valid && current_sub(d,2500).current);
+        release(d); puts("PASS SRT CRLF/multiline/entity/style/coordinates/exact cue gaps/backward SEEK");
+    }
+    {
+        auto s=std::string(ass_header)+
+            "Comment: 0,0:00:00.00,0:00:00.20,Default,,0,0,0,,not lyric\n"
+            "Dialogue: 0,0:00:02.00,0:00:06.00,Default,,0,0,0,,{\\an8}{\\k50}渡{\\kf100}口{\\ko50} test, comma\\Nline\n";
+        auto d=parse_sub(s,LyricsFormat::Ass);
+        assert(d.line_count==1 && d.word_count==3 && d.explicit_gaps);
+        assert(!strcmp(text(d,0),"渡口 test, comma line"));
+        auto cur=current_sub(d,3000);
+        assert(cur.word_timed && cur.completed_utf8_bytes==3 &&
+            cur.active_word_begin==3 && cur.active_word_end==6 && cur.active_word_progress_permille==500);
+        assert(cur.end_ms==4000 && current_sub(d,5999).valid && !current_sub(d,6000).valid);
+        release(d); puts("PASS ASS style/commas/linebreak and real k/kf/ko centisecond karaoke");
+    }
+    {
+        auto s=std::string("[Events]\nFormat: End, Style, Start, Text\n"
+            "Dialogue: 0:00:04.00,Default,0:00:01.00,{\\p1}m 0 0 l 10 10{\\p0}{\\K50}A{\\kt100}B\n"
+            "Dialogue: 0:00:05.00,Default,0:00:04.00,{\\k500}C\n"
+            "Dialogue: 0:00:06.00,Default,0:00:05.00,{\\p1}m 0 0 l 10 10\n"
+            "Dialogue: 0:00:07.00,Default,0:00:06.00,D\\hE\n");
+        auto d=parse_sub(s,LyricsFormat::Ass);
+        assert(d.line_count==3 && d.word_count==0);
+        assert(!strcmp(text(d,0),"AB") && !strcmp(text(d,1),"C") && !strcmp(text(d,2),"D E"));
+        assert(!current_sub(d,1500).word_timed && !current_sub(d,5000).valid);
+        release(d); puts("PASS ASS reordered Format, vector drawing ignored, unsupported/overlong karaoke degrades");
+    }
+    {
+        auto s=std::string("1\n00:00:04,000 --> 00:00:03,000\ninvalid interval\n\n"
+            "2\n999999:00:00,000 --> 999999:00:02,000\noverflow\n\n"
+            "3\n00:00:08,000 --> 00:00:10,000\nLater\n\n"
+            "4\n00:00:02,000 --> 00:00:04,000\nEarlier\n\n"
+            "5\n00:00:02,000 --> 00:00:03,000\nAlternate\n");
+        auto d=parse_sub(s,LyricsFormat::Srt);
+        assert(d.line_count==2 && d.row_count==3 && !strcmp(text(d,0),"Earlier"));
+        LyricsWindowSnapshot snap={};
+        lyrics_build_window(d,2500,LyricsDisplayMode::Alternate1,LYRICS_USE_DISPLAY_MODE,&snap,nullptr);
+        assert(!strcmp(snap.lines[2].text,"Alternate"));
+        snap={};
+        lyrics_build_window(d,3000,LyricsDisplayMode::Alternate1,LYRICS_USE_DISPLAY_MODE,&snap,nullptr);
+        assert(!snap.lines[2].valid);
+        release(d); puts("PASS malformed/overflow cues skipped, out-of-order sorting, alternate independent end");
+    }
+    {
+        std::string s="\xff\xfe";
+        for (char c:std::string("1\n00:00:01,000 --> 00:00:02,000\nA\n"))
+            {s+=c; s+='\0';}
+        auto d=parse_sub(s,LyricsFormat::Srt);
+        assert(d.line_count==1 && !strcmp(text(d,0),"A")); release(d);
+        std::string bad="not a subtitle";
+        assert(lyrics_parse_lrc(bad.data(),bad.size(),&d,LyricsFormat::Srt)==ESP_ERR_NOT_FOUND);
+        assert(live.empty()); puts("PASS UTF-16 BOM subtitle conversion and no valid cue failure isolation");
+    }
+    {
+        auto s=std::string(ass_header)+
+            "Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,{\\k50\\t(0,100,\\kf99)}A{\\k50}B\n"
+            "Dialogue: 0,0:00:04.00,0:00:06.00,Default,,0,0,0,,{unclosed{{{\n";
+        auto d=parse_sub(s,LyricsFormat::Ass);
+        assert(d.line_count==2 && d.word_count==2);
+        assert(d.words[0].end_ms==500 && d.words[1].end_ms==1000);
+        assert(!strcmp(text(d,0),"AB") && !strcmp(text(d,1),"{unclosed{{{"));
+        release(d); puts("PASS ASS nested transform not interpreted as karaoke; malformed brace handled once");
+    }
+    {
+        auto s=std::string(ass_header)+"Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,{\\k50}A{\\k50}B\n";
+        LyricsDocument d={}; 
+        fail_at=alloc_calls+1; assert(lyrics_parse_lrc(s.data(),s.size(),&d,LyricsFormat::Ass)==ESP_ERR_NO_MEM);
+        fail_at=0; assert(live.empty());
+        fail_at=alloc_calls+2; assert(lyrics_parse_lrc(s.data(),s.size(),&d,LyricsFormat::Ass)==ESP_ERR_NO_MEM);
+        fail_at=0; assert(live.empty());
+        fail_at=alloc_calls+3; assert(lyrics_parse_lrc(s.data(),s.size(),&d,LyricsFormat::Ass)==ESP_OK);
+        fail_at=0; assert(d.word_count==0 && !strcmp(text(d,0),"AB"));
+        release(d); puts("PASS subtitle PSRAM allocation failures, optional karaoke fallback and release");
     }
 
 }

@@ -93,6 +93,7 @@ struct LyricsDocument
     bool lddc_export = false;
     bool typed_groups = false;
     bool untyped_groups = false;
+    bool explicit_gaps = false; // SRT/ASS have independent start and end times.
 };
 
 static QueueHandle_t g_queue = nullptr;
@@ -971,79 +972,9 @@ static void lyrics_read_layout_tag(const char *p, const char *end, LyricsDocumen
     doc->layout_count = count;
 }
 
-static esp_err_t lyrics_parse_utf8_lrc(const char *data, size_t size, LyricsDocument *out)
+static esp_err_t lyrics_finalize_document(LyricsDocument &doc,uint32_t row_used,
+        uint32_t word_used,uint32_t text_used,LyricsDocument *out)
 {
-    if (!data || !size || !out) return ESP_ERR_INVALID_ARG;
-    if (size > 3U * LYRICS_FILE_MAX_BYTES) return ESP_ERR_INVALID_SIZE;
-    int32_t offset = 0;
-    LyricsDocument doc = {};
-    size_t row_capacity = 0, word_capacity = 0;
-    const char *end = data + size;
-    for (const char *p = data; p < end;) {
-        const char *line_end = lyrics_line_end(p, end);
-        lyrics_read_layout_tag(p, line_end, &doc);
-        const auto h = lyrics_read_header(p, line_end, &offset);
-        row_capacity += h.count;
-        if (row_capacity > LYRICS_MAX_ROWS) return ESP_ERR_INVALID_SIZE;
-        if (h.count && h.style != LyricsBodyStyle::Plain) {
-            if (word_capacity < LYRICS_MAX_WORDS) ++word_capacity;
-            for (const char *q = h.body; q < line_end && word_capacity < LYRICS_MAX_WORDS;) {
-                const char *after = nullptr;
-                uint32_t time, duration;
-                if (lyrics_read_word_tag(q, line_end, h.style, &after, &time, &duration)) {
-                    ++word_capacity; q = after;
-                } else ++q;
-            }
-        }
-        p = lyrics_next_line(line_end, end);
-    }
-    if (!row_capacity) return ESP_ERR_NOT_FOUND;
-    doc.offset_ms = offset;
-    doc.lines = static_cast<LyricsLineRow *>(lyrics_psram_alloc(row_capacity * sizeof(LyricsLineRow)));
-    doc.text_pool = static_cast<char *>(lyrics_psram_alloc(size + 4U));
-    doc.words = static_cast<LyricsWordRow *>(lyrics_psram_alloc(word_capacity * sizeof(LyricsWordRow)));
-    if (!doc.lines || !doc.text_pool) {
-        lyrics_document_release(&doc);
-        return ESP_ERR_NO_MEM;
-    }
-    if (!doc.words) word_capacity = 0; // optional word timing -> plain text
-    doc.text_pool[0] = '\0';
-    uint32_t text_used = 1U, row_used = 0U, word_used = 0U;
-    for (const char *p = data; p < end;) {
-        const char *line_end = lyrics_line_end(p, end);
-        const auto h = lyrics_read_header(p, line_end, nullptr);
-        if (h.count) {
-            const char *finish = line_end;
-            while (finish > h.body && (finish[-1] == ' ' || finish[-1] == '\t')) --finish;
-            uint32_t off = text_used;
-            const uint32_t word_start = word_used;
-            esp_err_t ret = h.style == LyricsBodyStyle::Plain
-                ? lyrics_append_normalized_text(h.body, finish, doc.text_pool, size + 4U, &text_used, &off)
-                : lyrics_append_timed_body(h, finish, doc.text_pool, size + 4U, &text_used,
-                    doc.words, static_cast<uint32_t>(word_capacity), &word_used);
-            if (ret != ESP_OK) {
-                lyrics_document_release(&doc);
-                return ret;
-            }
-            if (!doc.text_pool[off]) {
-                text_used = off; word_used = word_start;
-            } else {
-                for (size_t i = 0; i < h.count; ++i) {
-                    const int64_t raw = static_cast<int64_t>(h.times[i]) + offset;
-                    const uint32_t adjusted = static_cast<uint32_t>(
-                        std::max<int64_t>(0, std::min<int64_t>(UINT32_MAX, raw)));
-                    doc.lines[row_used] = {adjusted, h.times[i], off, word_start,
-                                          word_used - word_start, row_used, h.duration};
-                    ++row_used;
-                }
-            }
-        }
-        p = lyrics_next_line(line_end, end);
-    }
-    if (!row_used) {
-        lyrics_document_release(&doc);
-        return ESP_ERR_NOT_FOUND;
-    }
     qsort(doc.lines, row_used, sizeof(LyricsLineRow), lyrics_line_compare);
     // Collapse identical repeated lyrics, but retain up to three distinct rows
     // at the same timestamp in stable exporter order.
@@ -1136,6 +1067,84 @@ static esp_err_t lyrics_parse_utf8_lrc(const char *data, size_t size, LyricsDocu
     *out = doc;
     return ESP_OK;
 }
+
+static esp_err_t lyrics_parse_utf8_lrc(const char *data, size_t size, LyricsDocument *out)
+{
+    if (!data || !size || !out) return ESP_ERR_INVALID_ARG;
+    if (size > 3U * LYRICS_FILE_MAX_BYTES) return ESP_ERR_INVALID_SIZE;
+    int32_t offset = 0;
+    LyricsDocument doc = {};
+    size_t row_capacity = 0, word_capacity = 0;
+    const char *end = data + size;
+    for (const char *p = data; p < end;) {
+        const char *line_end = lyrics_line_end(p, end);
+        lyrics_read_layout_tag(p, line_end, &doc);
+        const auto h = lyrics_read_header(p, line_end, &offset);
+        row_capacity += h.count;
+        if (row_capacity > LYRICS_MAX_ROWS) return ESP_ERR_INVALID_SIZE;
+        if (h.count && h.style != LyricsBodyStyle::Plain) {
+            if (word_capacity < LYRICS_MAX_WORDS) ++word_capacity;
+            for (const char *q = h.body; q < line_end && word_capacity < LYRICS_MAX_WORDS;) {
+                const char *after = nullptr;
+                uint32_t time, duration;
+                if (lyrics_read_word_tag(q, line_end, h.style, &after, &time, &duration)) {
+                    ++word_capacity; q = after;
+                } else ++q;
+            }
+        }
+        p = lyrics_next_line(line_end, end);
+    }
+    if (!row_capacity) return ESP_ERR_NOT_FOUND;
+    doc.offset_ms = offset;
+    doc.lines = static_cast<LyricsLineRow *>(lyrics_psram_alloc(row_capacity * sizeof(LyricsLineRow)));
+    doc.text_pool = static_cast<char *>(lyrics_psram_alloc(size + 4U));
+    doc.words = static_cast<LyricsWordRow *>(lyrics_psram_alloc(word_capacity * sizeof(LyricsWordRow)));
+    if (!doc.lines || !doc.text_pool) {
+        lyrics_document_release(&doc);
+        return ESP_ERR_NO_MEM;
+    }
+    if (!doc.words) word_capacity = 0; // optional word timing -> plain text
+    doc.text_pool[0] = '\0';
+    uint32_t text_used = 1U, row_used = 0U, word_used = 0U;
+    for (const char *p = data; p < end;) {
+        const char *line_end = lyrics_line_end(p, end);
+        const auto h = lyrics_read_header(p, line_end, nullptr);
+        if (h.count) {
+            const char *finish = line_end;
+            while (finish > h.body && (finish[-1] == ' ' || finish[-1] == '\t')) --finish;
+            uint32_t off = text_used;
+            const uint32_t word_start = word_used;
+            esp_err_t ret = h.style == LyricsBodyStyle::Plain
+                ? lyrics_append_normalized_text(h.body, finish, doc.text_pool, size + 4U, &text_used, &off)
+                : lyrics_append_timed_body(h, finish, doc.text_pool, size + 4U, &text_used,
+                    doc.words, static_cast<uint32_t>(word_capacity), &word_used);
+            if (ret != ESP_OK) {
+                lyrics_document_release(&doc);
+                return ret;
+            }
+            if (!doc.text_pool[off]) {
+                text_used = off; word_used = word_start;
+            } else {
+                for (size_t i = 0; i < h.count; ++i) {
+                    const int64_t raw = static_cast<int64_t>(h.times[i]) + offset;
+                    const uint32_t adjusted = static_cast<uint32_t>(
+                        std::max<int64_t>(0, std::min<int64_t>(UINT32_MAX, raw)));
+                    doc.lines[row_used] = {adjusted, h.times[i], off, word_start,
+                                          word_used - word_start, row_used, h.duration};
+                    ++row_used;
+                }
+            }
+        }
+        p = lyrics_next_line(line_end, end);
+    }
+    if (!row_used) {
+        lyrics_document_release(&doc);
+        return ESP_ERR_NOT_FOUND;
+    }
+    return lyrics_finalize_document(doc,row_used,word_used,text_used,out);
+}
+
+#include "lyrics_subtitle_parser.inc"
 
 static uint32_t lyrics_group_first(const LyricsDocument &doc, uint32_t index)
 {
@@ -1311,7 +1320,8 @@ static void lyrics_project_words(const LyricsDocument &doc, const LyricsLineRow 
     }
 }
 
-static esp_err_t lyrics_parse_lrc(char *data, size_t size, LyricsDocument *out_document)
+static esp_err_t lyrics_parse_lrc(char *data, size_t size, LyricsDocument *out_document,
+                                  LyricsFormat format = LyricsFormat::Lrc)
 {
     if (data == nullptr || size == 0U || out_document == nullptr) {
         return ESP_ERR_INVALID_ARG;
@@ -1324,9 +1334,12 @@ static esp_err_t lyrics_parse_lrc(char *data, size_t size, LyricsDocument *out_d
         return ret;
     }
 
+    auto parse_utf8 = [&](const char *utf8,size_t bytes) {
+        return format==LyricsFormat::Lrc ? lyrics_parse_utf8_lrc(utf8,bytes,out_document) :
+            lyrics_parse_utf8_subtitle(utf8,bytes,format,out_document);
+    };
     if (detected.encoding == TextEncoding::Encoding::Utf8) {
-        return lyrics_parse_utf8_lrc(
-            data + detected.bom_bytes, size - detected.bom_bytes, out_document);
+        return parse_utf8(data + detected.bom_bytes, size - detected.bom_bytes);
     }
 
     // TextEncoding's generic converter can fall back to internal RAM. Lyrics
@@ -1369,7 +1382,7 @@ static esp_err_t lyrics_parse_lrc(char *data, size_t size, LyricsDocument *out_d
     ESP_LOGI(TAG, "LRC编码转换：%s -> UTF-8，source=%uB utf8=%uB",
         TextEncoding::encoding_name(detected.encoding),
         static_cast<unsigned>(size), static_cast<unsigned>(utf8_size));
-    ret = lyrics_parse_utf8_lrc(utf8, utf8_size, out_document);
+    ret = parse_utf8(utf8, utf8_size);
     heap_caps_free(utf8);
     return ret;
 }
@@ -1424,9 +1437,16 @@ static void lyrics_build_window(const LyricsDocument &primary, uint64_t position
     const uint8_t alternate = mode == LyricsDisplayMode::Alternate1 ? 1U :
         mode == LyricsDisplayMode::Alternate2 ? 2U : 0U;
     out->line_count = selected->line_count;
-    const uint32_t current = lyrics_group_at(*selected,position_ms);
+    const uint32_t group_at_position = lyrics_group_at(*selected,position_ms);
+    uint32_t current = group_at_position;
+    if (selected->explicit_gaps && current != UINT32_MAX) {
+        const auto &row = lyrics_alternate_row(*selected,current,alternate);
+        if (row.duration_ms != LYRICS_UNKNOWN_END &&
+            position_ms >= uint64_t(row.time_ms) + row.duration_ms)
+            current = UINT32_MAX;
+    }
     out->current_line_index = current;
-    const int64_t center = current == UINT32_MAX ? 0 : current;
+    const int64_t center = group_at_position == UINT32_MAX ? 0 : group_at_position;
     for (size_t slot = 0U; slot < LYRICS_VIEW_WINDOW_LINES; ++slot) {
         const int64_t index = center + static_cast<int64_t>(slot) - 2;
         if (index < 0 || index >= selected->line_count) continue;
@@ -1436,6 +1456,8 @@ static void lyrics_build_window(const LyricsDocument &primary, uint64_t position
             const auto *typed = lyrics_role_row(primary,group,role);
             if (typed) row = typed; // missing single-language line falls back to original
         }
+        // Keep neighbouring subtitle previews but blank the expired center.
+        if (selected->explicit_gaps && current == UINT32_MAX && slot == 2U) continue;
         auto &dest = out->lines[slot];
         lyrics_fill_window_line(*selected,*row,group,group == current,position_ms,dest);
         if (!dest.current) continue;
@@ -1542,7 +1564,7 @@ static void lyrics_task(void *arg)
         esp_err_t last_error = ESP_ERR_NOT_FOUND;
         // Prefer editable rich local files; retain the indexed LRC and basename
         // LRC as fallbacks. NAS continues using its indexed external locator.
-        static constexpr const char *extensions[] = {".eslrc", ".yrc", ".qrc", nullptr, ".lrc"};
+        static constexpr const char *extensions[] = {".eslrc", ".yrc", ".qrc", nullptr, ".lrc", ".ass", ".srt"};
         for (const char *extension : extensions) {
             if (!lyrics_request_is_latest(request.request_id)) {
                 ret = ESP_ERR_INVALID_STATE;
@@ -1558,7 +1580,14 @@ static void lyrics_task(void *arg)
             ret = request.is_nas
                 ? lyrics_read_nas_lrc(request, path, &file_data, &file_size)
                 : lyrics_read_file(request, path, &file_data, &file_size);
-            if (ret == ESP_OK) ret = lyrics_parse_lrc(file_data, file_size, &parsed);
+            if (ret == ESP_OK) {
+                const char *suffix = strrchr(path,'.');
+                const char *suffix_end = suffix ? suffix+strlen(suffix) : nullptr;
+                const LyricsFormat format = suffix && subtitle_iequal(suffix,suffix_end,".ass") ?
+                    LyricsFormat::Ass : suffix && subtitle_iequal(suffix,suffix_end,".srt") ?
+                    LyricsFormat::Srt : LyricsFormat::Lrc;
+                ret = lyrics_parse_lrc(file_data, file_size, &parsed,format);
+            }
             heap_caps_free(file_data);
             if (ret == ESP_OK || ret == ESP_ERR_INVALID_STATE) break;
             if (ret != ESP_ERR_NOT_FOUND) {

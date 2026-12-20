@@ -1440,7 +1440,12 @@ static void lyrics_view_timer_cb(lv_timer_t *timer)
 
     const bool document_changed = window.revision != g_last_document_revision;
     const bool line_changed = window.current_line_index != g_last_current_line;
-    if (document_changed || line_changed) {
+    // Subtitle gaps all use UINT32_MAX. A seek between two gaps still changes
+    // the surrounding preview rows even though there is no active lyric.
+    const bool gap_seek = window.state == LyricsLoadState::Ready &&
+        window.current_line_index == UINT32_MAX && audio_ok &&
+        audio.track_index == track_index && audio.seek_revision != g_last_seek_revision;
+    if (document_changed || line_changed || gap_seek) {
         bool animate_forward = false;
         if (!document_changed &&
             g_last_current_line != UINT32_MAX &&
