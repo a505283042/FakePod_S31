@@ -143,6 +143,7 @@ static SettingsPage g_page = SettingsPage::Main;
 static lv_obj_t *g_detail_values[16] = {};
 static SettingsPage g_pending_page = SettingsPage::Main;
 static bool g_audio_mode_switching = false;
+static lv_obj_t *g_line_direct_value = nullptr;
 static bool g_direct_armed = false;
 static uint32_t g_direct_arm_tick = 0;
 static lv_obj_t *g_brightness_card = nullptr;
@@ -276,6 +277,7 @@ static SettingsPage parent_page(SettingsPage page)
 static void clear_detail_value_refs()
 {
     for (lv_obj_t *&label : g_detail_values) label = nullptr;
+    g_line_direct_value = nullptr;
     g_direct_armed = false;
     g_detail_host = nullptr;
     g_brightness_card = nullptr;
@@ -834,7 +836,7 @@ static void add_detail_row(int16_t index, const char *title, const char *value, 
     }
 }
 
-static void add_clickable_detail_row(
+static lv_obj_t *add_clickable_detail_row(
     int16_t index,
     const char *title,
     const char *value,
@@ -857,6 +859,7 @@ static void add_clickable_detail_row(
     if (value_label != nullptr) {
         lv_obj_set_style_text_color(value_label, lv_color_hex(kAccentRgb), 0);
     }
+    return value_label;
 }
 
 static AudioOutputMode audio_mode_from_setting(DeviceAudioOutputMode mode)
@@ -969,7 +972,7 @@ static void line_direct_click_cb(lv_event_t *event)
     if (!g_direct_armed || now - g_direct_arm_tick > 5000U) {
         g_direct_armed = true;
         g_direct_arm_tick = now;
-        if (g_detail_values[8]) lv_label_set_text(g_detail_values[8], "再确认满幅!");
+        if (g_line_direct_value) lv_label_set_text(g_line_direct_value, "再确认满幅!");
         return;
     }
     apply_sound_mode(DeviceAudioOutputMode::LineDirect);
@@ -3006,7 +3009,7 @@ static void create_system_page(const DeviceSettingsSnapshot &settings)
            (clock.dac_clock_pending ? "PLL(待切)" : "PLL自动"));
     add_clickable_detail_row(8, "DAC时钟", clock_label,
         SettingsDetailIcon::AudioOutput, dac_clock_click_cb);
-    add_clickable_detail_row(9, "直通(仅线路)",
+    g_line_direct_value = add_clickable_detail_row(9, "直通(仅线路)",
         settings.audio_output_mode == DeviceAudioOutputMode::LineDirect ? "退出0dB" :
         settings.audio_output_mode == DeviceAudioOutputMode::LineOut ? "确认开启" : "先选线路可调",
         SettingsDetailIcon::AudioOutput, line_direct_click_cb);
