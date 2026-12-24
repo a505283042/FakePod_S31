@@ -22,6 +22,7 @@
 #include "media/library/media_catalog_v2.h"  // 歌曲标题/歌手 (catalog)
 #include "media/library/media_library.h"     // 歌曲 fallback 文件名 / technical info (含 duration_ms)
 #include "player_state.h"           // player_state_get_index / get_format / ...
+#include "pcf85063.h"               // PCF85063 硬件 RTC
 // 页面切换专用：AOD 不再是"遮罩"，而是一个真正的独立页面 ——
 //   进入 AOD 时把 4 个音乐页整个后台/关闭，切歌时 player_home 已后台化，
 //   不会再触发封面 move_foreground → 彻底杜绝"封面从 AOD 底下露出来"。
@@ -105,6 +106,7 @@ static lv_obj_t *g_aod_title      = nullptr;
 static lv_obj_t *g_aod_lyric      = nullptr;
 static lv_obj_t *g_aod_progress   = nullptr;   // lv_bar
 static lv_obj_t *g_aod_time       = nullptr;
+static lv_obj_t *g_aod_clock      = nullptr;   // PCF85063 实时时钟（HH:MM:SS）
 
 // AOD 右上角小锁：只做提醒（暗灰小字尺寸，不抢视觉）。
 static lv_obj_t *g_aod_tip_lock   = nullptr;
@@ -116,6 +118,8 @@ static uint32_t g_aod_last_lyric_line_idx  = UINT32_MAX;
 static uint64_t g_aod_last_pos_ms          = UINT64_MAX;
 static uint64_t g_aod_last_total_ms        = UINT64_MAX;
 static uint32_t g_aod_last_refresh_tick    = 0U;
+static uint32_t g_aod_last_clock_tick      = 0U;
+static int32_t g_aod_last_clock_key        = -1;  // 有效值为当天秒数；-2 表示无效
 static constexpr uint32_t kAODRefreshTickMs = 200U;   // 歌词/时间 200ms 刷新一次（解决歌词偏迟，
                                                         //   AudioStateSnapshot.position_ms 本身 250ms
                                                         //   更新，所以 200ms 基本同步播放进度）
@@ -292,8 +296,7 @@ static lv_obj_t *lock_widget_create(lv_obj_t *parent, int w, int h, const LockWi
 
 // ============================================================
 // AOD UI 创建 + 防烧屏抖动
-// （取消时钟显示，只保留中央大锁 + 右上角小锁，
-//  因为设备没有 RTC 芯片，显示假时钟没有意义，反而容易误导用户）
+// 顶部时钟直接读取 PCF85063；无效时间已在初始化时写入编译时间，读取失败显示 --:--:--。
 // ============================================================
 
 static void aod_create_ui()
@@ -342,6 +345,17 @@ static void aod_create_ui()
     const lv_color_t kC_Time   = lv_color_hex(0x7F848F);   // 深灰
     const lv_color_t kC_ProgBg = lv_color_hex(0x2A2F3A);   // 进度条底色（接近黑）
     const lv_color_t kC_ProgFg = lv_color_hex(0xA4A8B2);   // 进度条前景（中亮灰）
+
+    // ---------- 顶部 RTC 时钟（与下方播放时长分开） ----------
+    g_aod_clock = lv_label_create(g_aod_root);
+    lv_obj_set_size(g_aod_clock, 240, 48);
+    lv_obj_align(g_aod_clock, LV_ALIGN_TOP_MID, 0, 24);
+    lv_obj_set_style_text_align(g_aod_clock, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_set_style_text_color(g_aod_clock, kC_Title, 0);
+    lv_obj_set_style_text_font(g_aod_clock, ui_font != nullptr ? ui_font : lv_font_default(), 0);
+    lv_label_set_text(g_aod_clock, "--:--:--");
+    lv_obj_clear_flag(g_aod_clock, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_clear_flag(g_aod_clock, LV_OBJ_FLAG_SCROLLABLE);
 
     int y = kY0;
 
@@ -440,7 +454,7 @@ static void aod_create_ui()
     obj_set_visible(lv_obj_get_parent(g_lock_icon), false);   // 初始隐藏整个胶囊（未锁定状态）
 }
 
-// 30s ±1px 抖动防烧屏（对 AOD 的 5 个文字/进度 + 角落小锁整体偏移）
+// 30s ±1px 抖动防烧屏（对 AOD 时钟、音乐信息和角落小锁整体偏移）
 // 所有元素的"基础坐标"保持一致（kX0/kY0/对齐锚点），只是在基础上加上 (jx, jy) 再摆放。
 static void aod_apply_jitter_if_due(const TickType_t now)
 {
@@ -483,6 +497,10 @@ static void aod_apply_jitter_if_due(const TickType_t now)
     y += kCardH_Prog + kGap;
     if (g_aod_time)     lv_obj_set_pos(g_aod_time,     kX0 + jx, y + jy);
 
+    if (g_aod_clock != nullptr) {
+        lv_obj_align(g_aod_clock, LV_ALIGN_TOP_MID, jx, 24 + jy);
+    }
+
     // 右上角小锁：基础对齐 TOP_RIGHT (x=-36, y=36)
     if (g_aod_tip_lock != nullptr) {
         lv_obj_align(g_aod_tip_lock, LV_ALIGN_TOP_RIGHT,
@@ -491,7 +509,7 @@ static void aod_apply_jitter_if_due(const TickType_t now)
 }
 
 // ============================================================
-// AOD 周期刷新（1s 一次）：标题/歌词/进度/时间
+// AOD 周期刷新：RTC 每秒检查并显示 HH:MM:SS，音乐信息 200ms 检查
 // ============================================================
 static void aod_format_ms(char *out, size_t out_size, uint64_t ms)
 {
@@ -512,6 +530,25 @@ static void aod_refresh_now_playing_if_due(const TickType_t now_tick)
         return;
     }
     g_aod_last_refresh_tick = now_ms;
+
+    // 0) PCF85063 实时时钟：每秒读取一次，秒值不变时不触碰 LVGL 文本。
+    if (g_aod_last_clock_tick == 0U || (now_ms - g_aod_last_clock_tick) >= 1000U) {
+        g_aod_last_clock_tick = now_ms;
+        Pcf85063DateTime rtc_time = {};
+        bool valid = false;
+        const esp_err_t rtc_ret = pcf85063_get_datetime(&rtc_time, &valid);
+        const int32_t clock_key = (rtc_ret == ESP_OK && valid)
+            ? static_cast<int32_t>(rtc_time.hour * 3600U + rtc_time.minute * 60U + rtc_time.second) : -2;
+        if (g_aod_last_clock_key != clock_key) {
+            char clock_text[12] = "--:--:--";
+            if (clock_key >= 0) {
+                snprintf(clock_text, sizeof(clock_text), "%02u:%02u:%02u",
+                    rtc_time.hour, rtc_time.minute, rtc_time.second);
+            }
+            lv_label_set_text(g_aod_clock, clock_text);
+            g_aod_last_clock_key = clock_key;
+        }
+    }
 
     // 1) 播放快照（位置/总时长/曲目索引）
     AudioStateSnapshot snap = {};
@@ -736,6 +773,7 @@ static void apply_power_ui(ScreenPowerState prev, ScreenPowerState next)
         obj_set_visible(g_aod_root, true);
         lv_obj_move_foreground(g_aod_root);
         g_aod_last_refresh_tick = 0U;
+        g_aod_last_clock_tick = 0U;
         g_last_jitter_tick = 0;
         const TickType_t now = xTaskGetTickCount();
         aod_refresh_now_playing_if_due(now);
@@ -982,7 +1020,7 @@ esp_err_t screen_lock_simple_create()
     g_ready = true;
     g_menu_open = false;
     g_menu_highlight = ScreenActionRowToggleLock;
-    ESP_LOGI(TAG, "screen_lock_simple 创建完成：Normal + Unlocked（AOD 不显示时钟）");
+    ESP_LOGI(TAG, "screen_lock_simple 创建完成：Normal + Unlocked（AOD 使用 PCF85063 时钟）");
     return ESP_OK;
 }
 
@@ -1005,12 +1043,15 @@ void screen_lock_simple_destroy()
     g_aod_lyric       = nullptr;
     g_aod_progress    = nullptr;
     g_aod_time        = nullptr;
+    g_aod_clock       = nullptr;
     g_aod_tip_lock    = nullptr;
     g_aod_last_track_idx       = UINT32_MAX;
     g_aod_last_lyric_line_idx  = UINT32_MAX;
     g_aod_last_pos_ms          = UINT64_MAX;
     g_aod_last_total_ms        = UINT64_MAX;
     g_aod_last_refresh_tick    = 0U;
+    g_aod_last_clock_tick      = 0U;
+    g_aod_last_clock_key       = -1;
     g_lock_icon       = nullptr;
     g_menu_root       = nullptr;
     g_menu_panel      = nullptr;

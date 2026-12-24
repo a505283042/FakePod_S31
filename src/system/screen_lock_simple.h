@@ -33,7 +33,7 @@ typedef enum ScreenLockState : uint8_t
 typedef enum ScreenActionRow : uint8_t
 {
     ScreenActionRowToggleLock = 0,   // 🔒 锁屏
-    ScreenActionRowAOD         = 1,  // AOD 息屏显示（[锁]+灰字，无时钟）
+    ScreenActionRowAOD         = 1,  // AOD 息屏显示（RTC时钟+音乐信息）
     ScreenActionRowScreenOff   = 2,  // 熄屏（全黑）
     ScreenActionRowCancel      = 3,  // 取消 / 返回
     ScreenActionRowCount       = 4
@@ -136,7 +136,7 @@ void screen_action_menu_confirm_and_close(void);
 
 // ============================================================
 // 渲染 / 心跳（system_loop 中调用即可）
-// AOD 内部： 30s ±1px 抖动（不再有「时钟刷新」——硬件无 RTC）
+// AOD 内部：30s ±1px 抖动，每秒刷新 PCF85063 时钟（HH:MM:SS）
 // ============================================================
 void screen_lock_simple_render(void);
 

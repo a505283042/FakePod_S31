@@ -16,6 +16,7 @@
 #include "i2c_bus.h"
 #include "cst820.h"
 #include "qmi8658.h"
+#include "pcf85063.h"
 #include "audio_service.h"
 #include "sdcard.h"
 #include "display.h"
@@ -580,6 +581,28 @@ static void boot_state_update()
                     BootIssue::ImuUnavailable,
                     imu_ret,
                     "QMI8658 不可用，关闭姿态附加能力"
+                );
+            }
+
+            g_state =
+                BootState::InitRtc;
+
+            break;
+        }
+
+        // ====================================================
+        // PCF85063 RTC
+        // ====================================================
+
+        case BootState::InitRtc:
+        {
+            const esp_err_t rtc_ret = pcf85063_init();
+            if (rtc_ret != ESP_OK) {
+                boot_record_issue(
+                    BootFailureLevel::Optional,
+                    BootIssue::RtcUnavailable,
+                    rtc_ret,
+                    "PCF85063 不可用，AOD 时钟显示为 --:--:--"
                 );
             }
 

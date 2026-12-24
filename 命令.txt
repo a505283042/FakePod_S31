@@ -1,0 +1,19 @@
+在`d:\ESP32\FakePod_S31` 下执行：
+
+编译：
+
+pio run -e fakepod_s31
+
+编译并烧录到 COM3：
+
+pio run -e fakepod_s31 -t upload --upload-port COM3
+
+
+补充常用变体：
+
+- 只烧录不重编（产物已存在）：`pio run -e fakepod_s31 -t upload --upload-port COM3` 会自动增量编译，无需单独跳过。
+- 串口日志查看：`pio device monitor -b 115200 --port COM3`
+- 清理后全量重编（改了 CMake/版本号宏时用）：
+
+pio run -e fakepod_s31 -t clean && pio run -e fakepod_s31
+- 单文件快速语法检查不好用，直接`pio run -e fakepod_s31` ，增量编译约 16 秒。

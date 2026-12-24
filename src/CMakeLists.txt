@@ -55,6 +55,8 @@ idf_component_register(
 
         "drivers/imu/qmi8658.cpp"
 
+        "drivers/rtc/pcf85063.cpp"
+
         "drivers/storage/sdcard.cpp"
         "drivers/storage/storage_io.cpp"
 
@@ -146,6 +148,8 @@ idf_component_register(
         "drivers/ppa"
 
         "drivers/imu"
+
+        "drivers/rtc"
 
         "drivers/storage"
 
