@@ -472,7 +472,8 @@ void lyrics_marquee_set(LyricsMarquee &s, const LyricsWindowLine &line,
             (s.end_px - s.begin_px) * int32_t(line.active_word_progress_permille) / 1000);
     }
     auto frame = lyrics_marquee_frame(s.width,s.viewport,line.valid && line.current,
-        line.current && line.word_timed,fill,position,line.time_ms,line.end_ms,track_end);
+        line.current && line.word_timed,fill,position,line.time_ms,line.end_ms,track_end,
+        s.boundary_permille);
     if (changed || frame.offset != s.offset || frame.highlight != s.highlight) {
         s.offset = frame.offset;
         s.highlight = frame.highlight;

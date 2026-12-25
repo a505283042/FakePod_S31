@@ -26,6 +26,8 @@ struct LyricsMarquee {
     uint32_t base_rgb = 0;
     uint32_t accent_rgb = 0;
     int32_t width = 0, viewport = 0, offset = 0, highlight = 0;
+    // 已唱边界在视口里的位置（千分比）：越小越早把后面的字滚进屏幕。
+    int32_t boundary_permille = 750;
     uint16_t completed = UINT16_MAX, begin = UINT16_MAX, end = UINT16_MAX;
     int32_t completed_px = 0, begin_px = 0, end_px = 0;
 };

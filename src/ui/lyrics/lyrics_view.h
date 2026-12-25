@@ -1,6 +1,10 @@
 #pragma once
 
+#include <stdint.h>
+
 #include "lvgl.h"
+
+struct AudioStateSnapshot;
 
 // P1.4.3：真实 LRC 平滑歌词页 + 底部轻量控制 Overlay。
 // 5 个逻辑歌词槽位；当前句最多两行并使用彩色高亮；切句时只移动 5 个 label 做短时纵向缓动。
@@ -20,3 +24,8 @@ bool lyrics_view_process_overlay_interaction();
 
 // R.30 性能审计只读状态。
 bool lyrics_view_motion_is_active();
+
+// 锚点 + 已流逝微秒插值得到的播放位置：AudioStateSnapshot.position_ms 只是低频快照，
+// 直接用它做逐字高亮会逐句跳变。频谱页/磁带页与歌词页共用同一份锚点状态，
+// 因此三处都调用本函数即可获得同样顺滑的逐字推进。
+uint64_t lyrics_view_estimated_position_ms(const AudioStateSnapshot &audio);

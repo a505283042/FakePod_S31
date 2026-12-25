@@ -9,7 +9,7 @@ struct LyricsMarqueeFrame {
 };
 inline LyricsMarqueeFrame lyrics_marquee_frame(int32_t width, int32_t viewport,
     bool timed, bool word_timed, int32_t highlight, uint64_t position,
-    uint32_t start, uint32_t end, uint64_t track_end)
+    uint32_t start, uint32_t end, uint64_t track_end, int32_t boundary_permille = 750)
 {
     LyricsMarqueeFrame f{};
     f.highlight = word_timed ? std::clamp<int32_t>(highlight, 0, width) : width;
@@ -29,7 +29,10 @@ inline LyricsMarqueeFrame lyrics_marquee_frame(int32_t width, int32_t viewport,
         const uint64_t ramp = deadline * 3 / 4;
         const int32_t by_time = elapsed > ramp ?
             int32_t(uint64_t(overflow) * (elapsed - ramp) / (deadline - ramp)) : 0;
-        const int32_t follow = std::max<int32_t>(0, f.highlight - viewport * 3 / 4);
+        // boundary_permille 越小，已唱边界越靠左，后面的字越早进屏；
+        // 单行宽度受限的页面（频谱/磁带）用它避免唱到还没滚进来。
+        const int32_t follow = std::max<int32_t>(0,
+            f.highlight - viewport * std::clamp<int32_t>(boundary_permille, 200, 1000) / 1000);
         f.offset = std::clamp<int32_t>(std::max<int32_t>({by_word, by_time, follow}), 0, overflow);
     } else {
         f.offset = int32_t(uint64_t(overflow) * elapsed / deadline);

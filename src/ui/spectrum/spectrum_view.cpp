@@ -14,6 +14,7 @@
 #include "gesture/gesture_router.h"
 #include "media/library/media_catalog_v2.h"
 #include "lyrics_service.h"
+#include "lyrics_view.h"
 #include "nas_library_source.h"
 #include "lyrics_text_layout.h"
 #include "player/player_playlist.h"
@@ -81,6 +82,10 @@ constexpr int16_t SPECTRUM_LYRIC_X = 22;
 constexpr int16_t SPECTRUM_LYRIC_Y = 316;
 constexpr int16_t SPECTRUM_LYRIC_W = 416;
 constexpr int16_t SPECTRUM_LYRIC_H = 32;
+// “全部”模式有原文/翻译/罗马音三条：316..436 内三行各 32px、步进 44px；
+// 时间标签已移到频谱区域右上角，不再占用歌词下方的空间。
+constexpr int16_t SPECTRUM_LYRIC_COMPACT_H = 32;
+constexpr int16_t SPECTRUM_LYRIC_COMPACT_STEP = 40; // y = 316 / 356 / 396
 constexpr uint32_t SPECTRUM_LYRIC_POLL_FRAMES = 1U; // 复用现有帧定时器，按音频进度更新。
 
 // P1.5.3.2R.6：SegmentedColumns 调整为第一/默认样式，HorizontalMirror 第二，NeonRidge 第三。
@@ -158,8 +163,12 @@ lv_obj_t *g_spectrum_widget = nullptr;
 lv_obj_t *g_hi_res_guard = nullptr;
 lv_obj_t *g_lyric = nullptr;
 lv_obj_t *g_lyric_aux = nullptr;
+lv_obj_t *g_lyric_aux2 = nullptr;
 LyricsMarquee g_lyric_marquee;
 LyricsMarquee g_lyric_aux_marquee;
+LyricsMarquee g_lyric_aux2_marquee;
+// 当前歌词区已应用的副轨条数：0=两行原状，>=1=三行紧凑布局。
+uint8_t g_lyric_rows_extras = 0U;
 lv_timer_t *g_timer = nullptr;
 lv_timer_t *g_delayed_start_timer = nullptr;
 uint32_t g_timer_period_ms = SPECTRUM_FRAME_MP3_MS;
@@ -225,6 +234,36 @@ static lv_obj_t *spectrum_create_label(
     lv_label_set_long_mode(label, LV_LABEL_LONG_DOT);
     lv_label_set_text(label, text != nullptr ? text : "");
     return label;
+}
+
+// 歌词区行布局：extras 为空时保持原来的“当前句 + 单副轨”两行位置；
+// 有 extras（翻译/罗马音）时切成三行紧凑布局，只移动/缩放已有 label 并改显隐，不重建对象。
+static void spectrum_apply_lyric_row_layout(uint8_t extras_count, bool force)
+{
+    if (g_lyric == nullptr) return;
+    if (!force && extras_count == g_lyric_rows_extras) return;
+    g_lyric_rows_extras = extras_count;
+
+    const bool compact = extras_count > 0U;
+    const int16_t height = compact ? SPECTRUM_LYRIC_COMPACT_H : SPECTRUM_LYRIC_H;
+    const int16_t step = compact ? SPECTRUM_LYRIC_COMPACT_STEP : SPECTRUM_LYRIC_H;
+
+    lv_obj_set_pos(g_lyric, SPECTRUM_LYRIC_X, SPECTRUM_LYRIC_Y);
+    lv_obj_set_size(g_lyric, SPECTRUM_LYRIC_W, height);
+    lv_obj_remove_flag(g_lyric, LV_OBJ_FLAG_HIDDEN);
+
+    if (g_lyric_aux != nullptr) {
+        lv_obj_set_pos(g_lyric_aux, SPECTRUM_LYRIC_X, SPECTRUM_LYRIC_Y + step);
+        lv_obj_set_size(g_lyric_aux, SPECTRUM_LYRIC_W, height);
+        if (compact) lv_obj_remove_flag(g_lyric_aux, LV_OBJ_FLAG_HIDDEN);
+        else lv_obj_add_flag(g_lyric_aux, LV_OBJ_FLAG_HIDDEN);
+    }
+    if (g_lyric_aux2 != nullptr) {
+        lv_obj_set_pos(g_lyric_aux2, SPECTRUM_LYRIC_X, SPECTRUM_LYRIC_Y + step * 2);
+        lv_obj_set_size(g_lyric_aux2, SPECTRUM_LYRIC_W, height);
+        if (extras_count >= 2U) lv_obj_remove_flag(g_lyric_aux2, LV_OBJ_FLAG_HIDDEN);
+        else lv_obj_add_flag(g_lyric_aux2, LV_OBJ_FLAG_HIDDEN);
+    }
 }
 
 static void spectrum_refresh_header(uint32_t track_index)
@@ -317,13 +356,16 @@ static void spectrum_apply_style_layout()
     lv_obj_align(g_artist, LV_ALIGN_TOP_MID, 0, 60);
     lv_obj_set_style_text_color(g_artist, lv_color_hex(0x8995A6), 0);
 
-    lv_obj_set_pos(g_lyric, SPECTRUM_LYRIC_X, SPECTRUM_LYRIC_Y);
-    lv_obj_set_size(g_lyric, SPECTRUM_LYRIC_W, SPECTRUM_LYRIC_H);
-    lv_obj_remove_flag(g_lyric, LV_OBJ_FLAG_HIDDEN);
+    // 歌词行位置由当前 extras 决定（两行原状 / 三行紧凑），样式切换时强制重排一次。
+    spectrum_apply_lyric_row_layout(g_lyric_rows_extras, true);
 
-    lv_obj_set_size(g_time, 180, 30);
-    lv_obj_align(g_time, LV_ALIGN_BOTTOM_MID, 0, -38);
+    // 时间移到频谱区域右上角，把底部整块空间留给歌词。
+    lv_obj_set_size(g_time, 120, 24);
+    lv_obj_set_pos(g_time,
+        SPECTRUM_AREA_LEFT + SPECTRUM_AREA_W - 120, SPECTRUM_AREA_TOP + 4);
+    lv_obj_set_style_text_align(g_time, LV_TEXT_ALIGN_RIGHT, 0);
     lv_obj_set_style_text_color(g_time, lv_color_hex(0x7E8998), 0);
+    lv_obj_move_foreground(g_time);
 
     if (g_style == SpectrumStyle::NeonRidge) {
         lv_obj_set_pos(g_spectrum_widget, SPECTRUM_RIDGE_X, SPECTRUM_RIDGE_Y);
@@ -338,6 +380,7 @@ static void spectrum_apply_style_layout()
     lv_obj_move_foreground(g_artist);
     lv_obj_move_foreground(g_lyric);
     if (g_lyric_aux) lv_obj_move_foreground(g_lyric_aux);
+    if (g_lyric_aux2) lv_obj_move_foreground(g_lyric_aux2);
     lv_obj_move_foreground(g_time);
     lv_obj_invalidate(g_spectrum_widget);
 }
@@ -352,6 +395,7 @@ static void spectrum_clear_current_lyric(bool reset_request)
     }
     lyrics_marquee_clear(g_lyric_marquee);
     lyrics_marquee_clear(g_lyric_aux_marquee);
+    lyrics_marquee_clear(g_lyric_aux2_marquee);
 }
 
 static void spectrum_request_lyrics_if_needed(
@@ -397,8 +441,10 @@ static void spectrum_update_current_lyric(
             spectrum_clear_current_lyric(false);
             return;
         }
+        spectrum_apply_lyric_row_layout(0U, false);
         lyrics_marquee_static(g_lyric_marquee,phone.title);
         lyrics_marquee_clear(g_lyric_aux_marquee);
+        lyrics_marquee_clear(g_lyric_aux2_marquee);
         g_last_lyrics_document_revision = 0U;
         g_last_lyrics_line = UINT32_MAX;
         return;
@@ -409,7 +455,10 @@ static void spectrum_update_current_lyric(
         return;
     }
 
-    const uint64_t position_ms = audio.track_index == track_index ? audio.position_ms : 0U;
+    // 与歌词页共用“锚点 + 已流逝微秒”的平滑位置：低频快照之间逐字高亮继续推进，
+    // 不再逐句跳变。位置只对本曲有效，其他 Track 的快照仍按 0 处理。
+    const uint64_t position_ms = audio.track_index == track_index
+        ? lyrics_view_estimated_position_ms(audio) : 0U;
     LyricsWindowSnapshot window = {};
     LyricsWindowExtras extras = {};
     if (!lyrics_service_get_window(track_index, position_ms, &window, LYRICS_USE_DISPLAY_MODE, &extras)) {
@@ -443,8 +492,16 @@ static void spectrum_update_current_lyric(
     const uint64_t total = audio.track_index == track_index && audio.sample_rate_hz ?
         audio.total_frames * 1000ULL / audio.sample_rate_hz : 0U;
     lyrics_marquee_set(g_lyric_marquee,current,position_ms,total);
-    if (extras.count) lyrics_marquee_set(g_lyric_aux_marquee,extras.lines[0],position_ms,total);
-    else lyrics_marquee_clear(g_lyric_aux_marquee);
+    // “全部”模式：extras[0]=翻译、extras[1]=罗马音，各占一条副轨行。
+    spectrum_apply_lyric_row_layout(extras.count, false);
+    if (extras.count) {
+        lyrics_marquee_set(g_lyric_aux_marquee,extras.lines[0],position_ms,total);
+        if (extras.count >= 2U) lyrics_marquee_set(g_lyric_aux2_marquee,extras.lines[1],position_ms,total);
+        else lyrics_marquee_clear(g_lyric_aux2_marquee);
+    } else {
+        lyrics_marquee_clear(g_lyric_aux_marquee);
+        lyrics_marquee_clear(g_lyric_aux2_marquee);
+    }
 
 }
 
@@ -1387,11 +1444,24 @@ void spectrum_view_create(lv_obj_t *screen)
     g_lyric_aux = spectrum_create_label(
         g_root, "", lv_color_hex(0xAEB5BF), SPECTRUM_LYRIC_W, SPECTRUM_LYRIC_H);
     if (g_lyric_aux) lv_obj_set_pos(g_lyric_aux,SPECTRUM_LYRIC_X,SPECTRUM_LYRIC_Y+SPECTRUM_LYRIC_H);
+    // 第三行只服务“全部”模式的罗马音，默认隐藏，由行布局函数按 extras 显隐。
+    g_lyric_aux2 = spectrum_create_label(
+        g_root, "", lv_color_hex(0xAEB5BF), SPECTRUM_LYRIC_W, SPECTRUM_LYRIC_H);
+    if (g_lyric_aux2) {
+        lv_obj_set_pos(g_lyric_aux2, SPECTRUM_LYRIC_X, SPECTRUM_LYRIC_Y + SPECTRUM_LYRIC_H * 2);
+        lv_obj_add_flag(g_lyric_aux2, LV_OBJ_FLAG_HIDDEN);
+    }
     lyrics_marquee_bind(g_lyric_marquee,g_lyric,0xAEB5BF,0xE8E8E8);
     lyrics_marquee_bind(g_lyric_aux_marquee,g_lyric_aux,0x737D8B,0xAEB5BF);
+    lyrics_marquee_bind(g_lyric_aux2_marquee,g_lyric_aux2,0x737D8B,0xAEB5BF);
+    // 频谱页只有一行宽度：把已唱边界压到视口 55%，后面的字提前滚进来。
+    g_lyric_marquee.boundary_permille = 550;
+    g_lyric_aux_marquee.boundary_permille = 550;
+    g_lyric_aux2_marquee.boundary_permille = 550;
 
-    g_time = spectrum_create_label(g_root, "0:00", lv_color_hex(0x7E8998), 180, 30);
-    lv_obj_align(g_time, LV_ALIGN_BOTTOM_MID, 0, -38);
+    g_time = spectrum_create_label(g_root, "0:00", lv_color_hex(0x7E8998), 120, 24);
+    lv_obj_set_pos(g_time, SPECTRUM_AREA_LEFT + SPECTRUM_AREA_W - 120, SPECTRUM_AREA_TOP + 4);
+    lv_obj_set_style_text_align(g_time, LV_TEXT_ALIGN_RIGHT, 0);
 
     spectrum_apply_style_layout();
 

@@ -1408,37 +1408,6 @@ static void lyrics_view_request_if_needed(uint32_t track_index)
     }
 }
 
-static uint64_t lyrics_view_estimated_position_ms(const AudioStateSnapshot &audio)
-{
-    const int64_t now_us = esp_timer_get_time();
-    const bool anchor_changed =
-        g_clock_track != audio.track_index ||
-        g_clock_playback_revision != audio.playback_revision ||
-        g_clock_seek_revision != audio.seek_revision ||
-        g_clock_state != audio.state ||
-        g_clock_observed_position_ms != audio.position_ms;
-
-    if (anchor_changed) {
-        g_clock_track = audio.track_index;
-        g_clock_playback_revision = audio.playback_revision;
-        g_clock_seek_revision = audio.seek_revision;
-        g_clock_state = audio.state;
-        g_clock_observed_position_ms = audio.position_ms;
-        g_clock_anchor_position_ms = audio.position_ms;
-        g_clock_anchor_us = now_us;
-    }
-
-    uint64_t position = g_clock_anchor_position_ms;
-    if (audio.state == AudioPlaybackState::Playing && now_us > g_clock_anchor_us) {
-        position += static_cast<uint64_t>((now_us - g_clock_anchor_us) / 1000LL);
-    }
-    const uint64_t total = lyrics_view_total_ms(audio);
-    if (total > 0U && position > total) {
-        position = total;
-    }
-    return position;
-}
-
 static void lyrics_view_motion_timer_cb(lv_timer_t *timer)
 {
     (void)timer;
@@ -1632,6 +1601,39 @@ static void lyrics_view_timer_cb(lv_timer_t *timer)
 }
 
 } // namespace
+
+// 平滑播放位置：锚点 + 已流逝微秒插值。频谱页与磁带页也要用同一份时钟，
+// 因此本函数拥有外部链接（声明在 lyrics_view.h），内部逻辑与页面自身使用完全一致。
+uint64_t lyrics_view_estimated_position_ms(const AudioStateSnapshot &audio)
+{
+    const int64_t now_us = esp_timer_get_time();
+    const bool anchor_changed =
+        g_clock_track != audio.track_index ||
+        g_clock_playback_revision != audio.playback_revision ||
+        g_clock_seek_revision != audio.seek_revision ||
+        g_clock_state != audio.state ||
+        g_clock_observed_position_ms != audio.position_ms;
+
+    if (anchor_changed) {
+        g_clock_track = audio.track_index;
+        g_clock_playback_revision = audio.playback_revision;
+        g_clock_seek_revision = audio.seek_revision;
+        g_clock_state = audio.state;
+        g_clock_observed_position_ms = audio.position_ms;
+        g_clock_anchor_position_ms = audio.position_ms;
+        g_clock_anchor_us = now_us;
+    }
+
+    uint64_t position = g_clock_anchor_position_ms;
+    if (audio.state == AudioPlaybackState::Playing && now_us > g_clock_anchor_us) {
+        position += static_cast<uint64_t>((now_us - g_clock_anchor_us) / 1000LL);
+    }
+    const uint64_t total = lyrics_view_total_ms(audio);
+    if (total > 0U && position > total) {
+        position = total;
+    }
+    return position;
+}
 
 void lyrics_view_create(lv_obj_t *screen)
 {
