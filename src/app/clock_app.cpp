@@ -599,11 +599,11 @@ static void create_wake_page()
     lv_obj_t *autoplay_label = make_label(g_content, "开机播放", kSecondaryTextRgb, LV_TEXT_ALIGN_LEFT);
     if (autoplay_label != nullptr) {
         lv_obj_set_width(autoplay_label, 104);
-        lv_obj_set_pos(autoplay_label, 14, 306);
+        lv_obj_set_pos(autoplay_label, 14, 322);
     }
     g_wake_autoplay_switch = lv_switch_create(g_content);
     if (g_wake_autoplay_switch != nullptr) {
-        lv_obj_set_pos(g_wake_autoplay_switch, 146, 300);
+        lv_obj_set_pos(g_wake_autoplay_switch, 146, 316);
         lv_obj_set_size(g_wake_autoplay_switch, 74, 38);
         lv_obj_set_style_radius(g_wake_autoplay_switch, 19, 0);
         lv_obj_set_style_border_width(g_wake_autoplay_switch, 1, 0);
@@ -617,7 +617,7 @@ static void create_wake_page()
         lv_obj_add_event_cb(g_wake_autoplay_switch, wake_autoplay_cb, LV_EVENT_VALUE_CHANGED, nullptr);
     }
 
-    make_button(g_content, 232, 298, 208, 44, "保存设置", wake_save_cb);
+    make_button(g_content, 232, 314, 208, 44, "保存设置", wake_save_cb);
     update_wake_controls();
 }
 
