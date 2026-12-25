@@ -6,6 +6,8 @@
 #include "esp_lvgl_port.h"
 
 #include "axp2101.h"
+#include "clock_service.h"
+#include "device_settings.h"
 #include "persistent_state.h"
 #include "audio_service.h"
 #include "wifi_service.h"
@@ -14,6 +16,7 @@
 #include "display.h"
 #include "screen_lock_simple.h"
 #include "font/font_manager.h"
+#include "ui_common.h"
 
 static const char *TAG = "sleep_svc";
 
@@ -22,6 +25,9 @@ static uint32_t g_last_activity_tick = 0;   // 最近一次用户活动的 tick
 static bool     g_entering = false;         // 防止重入
 static lv_obj_t *g_shutdown_ui = nullptr;
 static constexpr uint32_t SHUTDOWN_ANIMATION_MIN_MS = 1500U;
+// PMU 接受断电命令后通常几十毫秒内切断系统电源；只有超过该窗口仍存活才判定为失败。
+// 该窗口内必须保持 RTC Alarm 武装，否则定时开机永远不会唤醒设备。
+static constexpr uint32_t POWER_OFF_CONFIRM_MS = 3000U;
 
 // 运行时档位（不存 NVS）：关机 / 复位后 RAM 丢失，定时自动失效（一次性）。
 static uint8_t  g_sleep_timer_minutes = 0U;
@@ -121,7 +127,10 @@ static void shutdown_ui_hide(void)
             lv_obj_delete(g_shutdown_ui);
             g_shutdown_ui = nullptr;
         }
+        display_set_output_enabled(true);
         lvgl_port_unlock();
+    } else {
+        display_set_output_enabled(true);
     }
     screen_lock_simple_set_power(ScreenPowerNormal);
 }
@@ -155,6 +164,31 @@ static void shutdown_before_power_off(void)
     (void)persistent_state_flush();
 }
 
+static void shutdown_restore_after_abort()
+{
+    // 定时开机武装或 PMIC 断电失败时，无线服务恢复到用户保存的状态。
+    DeviceSettingsSnapshot settings = {};
+    if (!device_settings_get_snapshot(&settings)) return;
+    if (settings.wifi_enabled && wifi_service_has_credentials()) {
+        const esp_err_t ret = wifi_service_connect_saved();
+        if (ret != ESP_OK) ESP_LOGW(TAG, "关机中止后恢复Wi-Fi失败：%s", esp_err_to_name(ret));
+    } else {
+        ble_remote_service_set_mode(settings.ble_enabled
+            ? settings.bluetooth_mode : DeviceBluetoothMode::Off);
+    }
+}
+
+static esp_err_t shutdown_abort(esp_err_t reason, const char *detail)
+{
+    clock_service_abort_power_off();
+    g_entering = false;
+    g_last_activity_tick = now_ms();
+    shutdown_ui_hide();
+    shutdown_restore_after_abort();
+    ui_common_show_notice("已取消关机", detail);
+    return reason;
+}
+
 esp_err_t sleep_service_power_off_now(void)
 {
     if (g_entering) return ESP_ERR_INVALID_STATE;
@@ -172,6 +206,13 @@ esp_err_t sleep_service_power_off_now(void)
     }
 
     // 动画结束后让 CO5300 进入 SLPIN，避免断电前亮屏电流冲击。
+    // RTC Alarm 尽量在最后阶段武装；若启用定时开机但写入失败，必须保留整机供电。
+    const esp_err_t alarm_ret = clock_service_prepare_power_off();
+    if (alarm_ret != ESP_OK) {
+        ESP_LOGE(TAG, "定时开机准备失败，中止关机：%s", esp_err_to_name(alarm_ret));
+        return shutdown_abort(alarm_ret, "定时开机设置失败，请检查RTC");
+    }
+
     if (lvgl_port_lock(300)) {
         display_set_output_enabled(false);
         lvgl_port_unlock();
@@ -181,19 +222,24 @@ esp_err_t sleep_service_power_off_now(void)
 
     // 给 NVS 落盘与面板 SLEEPIN 留出时间，再断电，避免写 flash 途中掉电。
     vTaskDelay(pdMS_TO_TICKS(300));
-    esp_err_t ret = axp2101_power_off();
+    const esp_err_t ret = axp2101_power_off();
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "软件关机命令失败(%s)：恢复界面，可再次长按关机", esp_err_to_name(ret));
-    } else {
-        ESP_LOGE(TAG, "软件关机命令已下发，但系统仍在运行：恢复界面并允许重试");
-        ret = ESP_ERR_INVALID_STATE;
+        return shutdown_abort(ret, "电源关断命令发送失败，请重试");
     }
 
-    // 正常不会执行到这里；PMU 未断电时恢复界面，避免设备卡在黑屏。
-    g_entering = false;
-    g_last_activity_tick = now_ms();
-    shutdown_ui_hide();
-    return ret;
+    // 命令已被 PMU 接受：RTC Alarm 必须保持武装，绝不能在这里撤销。
+    // 早期实现把“命令下发后系统仍存活几百毫秒”误判为失败并清除 AIE，
+    // 结果闹钟到点只置 AF、INT 不被拉低，AXP2101 永远不会被唤醒。
+    // 这里只给 PMU 一小段完成窗口；超过窗口仍存活才按真正的失败处理。
+    const uint32_t power_drop_deadline = now_ms() + POWER_OFF_CONFIRM_MS;
+    while (now_ms() < power_drop_deadline) {
+        vTaskDelay(pdMS_TO_TICKS(50));
+    }
+
+    ESP_LOGE(TAG, "PMU断电命令已下发，%u毫秒内未断电：撤销定时开机并恢复界面",
+        static_cast<unsigned>(POWER_OFF_CONFIRM_MS));
+    return shutdown_abort(ESP_ERR_INVALID_STATE, "电源未能断开，请重试");
 }
 
 void sleep_service_update(void)

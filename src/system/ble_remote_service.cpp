@@ -15,6 +15,7 @@
 #include "bt_audio_avrc.h"
 #include "app/app_manager.h"
 #include "battery_service.h"
+#include "clock_service.h"
 #include "media_catalog_v2.h"
 #include "player_control.h"
 #include "remote_music_seek.h"
@@ -185,6 +186,12 @@ static constexpr TickType_t kMetadataReplayDelay = pdMS_TO_TICKS(750);
 // R46.0.55：复用现有加密 Command Characteristic 分片下发 Wi-Fi 凭据，避免新增GATT句柄触发Android缓存。
 static constexpr uint8_t kWifiProvisionCommand = 0x20U;
 static constexpr size_t kWifiProvisionMaxBytes = 96U; // SSID<=32 + NUL + password<=63
+// RTC对时Command：0x1C + 小端年份 + 月/日/时/分/秒，共8B。
+// 完成Event：0x0B + 协议版本 + 结果 + 原日期时间 + 星期，共11B；0=成功，非0=失败。
+static constexpr uint8_t kRtcSyncCommand = 0x1CU;
+static constexpr uint8_t kRtcSyncEvent = 0x0BU;
+static constexpr size_t kRtcSyncCommandBytes = 8U;
+static constexpr size_t kRtcSyncEventBytes = 11U;
 // 128 位 UUID 保持原字节序（小端存 LSB），与手机端协议一致。
 static const uint8_t kControlServiceUuid[16] = {
     0x64, 0x6F, 0x50, 0x46, 0x6D, 0x0E, 0x3A, 0x8F,
@@ -198,6 +205,10 @@ static const uint8_t kControlEventUuid[16] = {
 
 static bool g_control_event_notify_enabled = false;
 static bool g_force_status_notify = false;
+static Pcf85063DateTime g_rtc_sync_request = {};
+static bool g_rtc_sync_request_pending = false;
+static uint8_t g_rtc_sync_notify_packet[kRtcSyncEventBytes] = {};
+static bool g_rtc_sync_notify_pending = false;
 // The host only assembles bounded command bytes. The runtime pump owns replies.
 static uint8_t g_ble_library_request[32] = {};
 static uint8_t g_ble_library_received = 0;
@@ -295,6 +306,7 @@ static const char *control_command_name(uint8_t command)
         case 0x19U: return "睡眠关机定时";
         case 0x1AU: return "屏幕亮度";
         case 0x1BU: return "音频输出模式";
+        case 0x1CU: return "RTC对时";
         default: return "未知";
     }
 }
@@ -822,6 +834,24 @@ static void update_phone_state_notify(TickType_t now)
         return;
     }
 
+    // RTC对时结果优先于周期状态发送；未订阅或发送失败时保留pending，不影响RTC写入。
+    uint8_t rtc_sync_packet[kRtcSyncEventBytes] = {};
+    portENTER_CRITICAL(&g_lock);
+    const bool rtc_sync_pending = g_rtc_sync_notify_pending;
+    if (rtc_sync_pending) {
+        memcpy(rtc_sync_packet, g_rtc_sync_notify_packet, sizeof(rtc_sync_packet));
+    }
+    portEXIT_CRITICAL(&g_lock);
+    if (rtc_sync_pending) {
+        if (!connection_is_encrypted()) return;
+        if (notify_phone_event(conn_handle, rtc_sync_packet, sizeof(rtc_sync_packet)) == 0) {
+            portENTER_CRITICAL(&g_lock);
+            g_rtc_sync_notify_pending = false;
+            portEXIT_CRITICAL(&g_lock);
+        }
+        return;
+    }
+
     // Sample stable control snapshots at 100ms, but keep metadata fragmentation fast.
     if (!force_status && !force_metadata_refresh && g_aux_check_due != 0 && !tick_due(now, g_aux_check_due)) {
         if (g_metadata_chunk_index < g_metadata_chunk_count && connection_is_encrypted())
@@ -1049,6 +1079,81 @@ static int handle_wifi_provision_fragment(const uint8_t *payload, size_t payload
     return 0;
 }
 
+static int handle_rtc_sync_command(const uint8_t *payload, size_t payload_len)
+{
+    if (payload_len != kRtcSyncCommandBytes) return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
+
+    const uint16_t year = static_cast<uint16_t>(
+        payload[1] | (static_cast<uint16_t>(payload[2]) << 8U));
+    if (year < 2000U || year > 2099U ||
+        payload[3] < 1U || payload[3] > 12U ||
+        payload[4] < 1U || payload[4] > 31U || payload[5] > 23U ||
+        payload[6] > 59U || payload[7] > 59U) {
+        return BLE_ATT_ERR_UNLIKELY;
+    }
+
+    Pcf85063DateTime request = {};
+    request.year = year;
+    request.month = payload[3];
+    request.day = payload[4];
+    request.hour = payload[5];
+    request.minute = payload[6];
+    request.second = payload[7];
+
+    bool queued = false;
+    portENTER_CRITICAL(&g_lock);
+    if (!g_rtc_sync_request_pending) {
+        g_rtc_sync_request = request;
+        g_rtc_sync_request_pending = true;
+        queued = true;
+    }
+    portEXIT_CRITICAL(&g_lock);
+    return queued ? 0 : BLE_ATT_ERR_UNLIKELY;
+}
+
+static void update_rtc_sync_request()
+{
+    Pcf85063DateTime request = {};
+    portENTER_CRITICAL(&g_lock);
+    const bool pending = g_rtc_sync_request_pending;
+    if (pending) {
+        request = g_rtc_sync_request;
+        g_rtc_sync_request_pending = false;
+    }
+    portEXIT_CRITICAL(&g_lock);
+    if (!pending) return;
+
+    // GATT回调只排队；PCF85063的I2C访问固定在system-loop上下文执行。
+    request.weekday = clock_service_weekday_for_date(request.year, request.month, request.day);
+    const esp_err_t ret = clock_service_set_datetime(&request);
+
+    uint8_t packet[kRtcSyncEventBytes] = {};
+    packet[0] = kRtcSyncEvent;
+    packet[1] = kPhoneEventProtocolVersion;
+    packet[2] = ret == ESP_OK ? 0U : 1U;
+    write_u16_le(&packet[3], request.year);
+    packet[5] = request.month;
+    packet[6] = request.day;
+    packet[7] = request.hour;
+    packet[8] = request.minute;
+    packet[9] = request.second;
+    packet[10] = request.weekday;
+    portENTER_CRITICAL(&g_lock);
+    memcpy(g_rtc_sync_notify_packet, packet, sizeof(packet));
+    g_rtc_sync_notify_pending = true;
+    portEXIT_CRITICAL(&g_lock);
+
+    if (ret == ESP_OK) {
+        ESP_LOGI(TAG, "BLE RTC对时成功：%04u-%02u-%02u %02u:%02u:%02u weekday=%u",
+            request.year, request.month, request.day, request.hour, request.minute,
+            request.second, request.weekday);
+    } else {
+        ESP_LOGE(TAG, "BLE RTC对时失败：%04u-%02u-%02u %02u:%02u:%02u ret=%s",
+            request.year, request.month, request.day, request.hour, request.minute,
+            request.second, esp_err_to_name(ret));
+    }
+}
+
 static int execute_control_write(
     uint16_t conn_handle,
     const uint8_t *payload,
@@ -1068,6 +1173,9 @@ static int execute_control_write(
     if (command == 0x31U) return handle_library_fragment(payload, payload_len);
     if (command == kWifiProvisionCommand) {
         return handle_wifi_provision_fragment(payload, payload_len);
+    }
+    if (command == kRtcSyncCommand) {
+        return handle_rtc_sync_command(payload, payload_len);
     }
 
     if (command == 0x18U) {
@@ -2837,6 +2945,9 @@ bool ble_remote_service_request_audio_role(DeviceBluetoothAudioRole role)
 
 void ble_remote_service_update()
 {
+#if FAKEPOD_BLE_FOUNDATION_ENABLED
+    update_rtc_sync_request();
+#endif
     // A2DP media handshake stays independent of BLE GATT.
     bt_audio_source_update();
     bt_audio_sink_update();

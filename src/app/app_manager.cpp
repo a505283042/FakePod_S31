@@ -29,6 +29,7 @@ static constexpr const char *kBuiltinNames[static_cast<size_t>(AppId::Count)] = 
     "图片播放",
     "电子书",
     "设置",
+    "时钟",
 };
 
 static bool app_id_valid(AppId id)

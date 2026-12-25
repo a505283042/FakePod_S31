@@ -12,11 +12,17 @@ static i2c_master_dev_handle_t g_device = nullptr;
 static bool g_ready = false;
 
 static constexpr uint8_t REG_CONTROL1 = 0x00;
+static constexpr uint8_t REG_CONTROL2 = 0x01;
 static constexpr uint8_t REG_SECONDS = 0x04;
+static constexpr uint8_t REG_ALARM_SECONDS = 0x0B;
 static constexpr uint8_t CONTROL1_STOP = 0x20;
 static constexpr uint8_t CONTROL1_12H = 0x08;
+static constexpr uint8_t CONTROL2_AIE = 0x80;
+static constexpr uint8_t CONTROL2_AF = 0x40;
+static constexpr uint8_t ALARM_DISABLE_FIELD = 0x80;
 static constexpr uint8_t SECONDS_OS = 0x80;
 static constexpr size_t DATETIME_SIZE = 7;
+static constexpr size_t ALARM_SIZE = 5;
 
 static uint8_t bcd_to_dec(uint8_t value)
 {
@@ -34,6 +40,15 @@ static uint8_t days_in_month(uint16_t year, uint8_t month)
     if (month == 0U || month > 12U) return 0U;
     if (month == 2U && ((year % 4U) == 0U)) return 29U;
     return days[month - 1U];
+}
+
+static uint8_t weekday_for_date(uint16_t year, uint8_t month, uint8_t day)
+{
+    static constexpr uint8_t offsets[] = {0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4};
+    uint16_t adjusted_year = year;
+    if (month < 3U) --adjusted_year;
+    return static_cast<uint8_t>((adjusted_year + adjusted_year / 4U - adjusted_year / 100U +
+        adjusted_year / 400U + offsets[month - 1U] + day) % 7U);
 }
 
 static bool datetime_is_valid(const Pcf85063DateTime &time)
@@ -79,6 +94,7 @@ esp_err_t pcf85063_get_datetime(Pcf85063DateTime *out_time, bool *out_valid)
     out_time->minute = bcd_to_dec(data[1] & 0x7FU);
     out_time->hour = bcd_to_dec(data[2] & 0x3FU);
     out_time->day = bcd_to_dec(data[3] & 0x3FU);
+    out_time->weekday = data[4] & 0x07U;
     out_time->month = bcd_to_dec(data[5] & 0x1FU);
     out_time->year = static_cast<uint16_t>(2000U + bcd_to_dec(data[6]));
 
@@ -99,7 +115,8 @@ esp_err_t pcf85063_set_datetime(const Pcf85063DateTime *time)
 
     const uint8_t values[DATETIME_SIZE] = {
         dec_to_bcd(time->second), dec_to_bcd(time->minute), dec_to_bcd(time->hour),
-        dec_to_bcd(time->day), 0U, dec_to_bcd(time->month),
+        dec_to_bcd(time->day), weekday_for_date(time->year, time->month, time->day),
+        dec_to_bcd(time->month),
         dec_to_bcd(static_cast<uint8_t>(time->year - 2000U))
     };
     for (size_t i = 0; i < DATETIME_SIZE; ++i) {
@@ -108,6 +125,79 @@ esp_err_t pcf85063_set_datetime(const Pcf85063DateTime *time)
     }
     return i2c_bus_write_reg8(
         g_device, REG_CONTROL1, control1 & ~(CONTROL1_STOP | CONTROL1_12H));
+}
+
+esp_err_t pcf85063_get_alarm_status(Pcf85063AlarmStatus *out_status)
+{
+    if (out_status == nullptr) return ESP_ERR_INVALID_ARG;
+    *out_status = {};
+    if (!g_ready || g_device == nullptr) return ESP_ERR_INVALID_STATE;
+
+    const esp_err_t ret = i2c_bus_read_reg8(g_device, REG_CONTROL2, &out_status->control2);
+    if (ret != ESP_OK) return ret;
+    out_status->enabled = (out_status->control2 & CONTROL2_AIE) != 0U;
+    out_status->flagged = (out_status->control2 & CONTROL2_AF) != 0U;
+    return ESP_OK;
+}
+
+esp_err_t pcf85063_disable_alarm()
+{
+    if (!g_ready || g_device == nullptr) return ESP_ERR_INVALID_STATE;
+    uint8_t control2 = 0U;
+    esp_err_t ret = i2c_bus_read_reg8(g_device, REG_CONTROL2, &control2);
+    if (ret != ESP_OK) return ret;
+    // AF/TF 写 0 清除、写 1 保持；这里只清 AF，不影响定时器 TF。
+    ret = i2c_bus_write_reg8(
+        g_device, REG_CONTROL2, control2 & ~(CONTROL2_AIE | CONTROL2_AF));
+    if (ret != ESP_OK) return ret;
+
+    Pcf85063AlarmStatus status = {};
+    ret = pcf85063_get_alarm_status(&status);
+    if (ret != ESP_OK) return ret;
+    return !status.enabled && !status.flagged ? ESP_OK : ESP_FAIL;
+}
+
+esp_err_t pcf85063_set_alarm(const Pcf85063DateTime *time)
+{
+    if (time == nullptr || !datetime_is_valid(*time)) return ESP_ERR_INVALID_ARG;
+    if (!g_ready || g_device == nullptr) return ESP_ERR_INVALID_STATE;
+
+    uint8_t control2 = 0U;
+    esp_err_t ret = i2c_bus_read_reg8(g_device, REG_CONTROL2, &control2);
+    if (ret != ESP_OK) return ret;
+    ret = i2c_bus_write_reg8(
+        g_device, REG_CONTROL2, control2 & ~(CONTROL2_AIE | CONTROL2_AF));
+    if (ret != ESP_OK) return ret;
+
+    const uint8_t values[ALARM_SIZE] = {
+        dec_to_bcd(time->second), dec_to_bcd(time->minute), dec_to_bcd(time->hour),
+        dec_to_bcd(time->day), ALARM_DISABLE_FIELD
+    };
+    for (size_t i = 0; i < ALARM_SIZE; ++i) {
+        ret = i2c_bus_write_reg8(
+            g_device, static_cast<uint8_t>(REG_ALARM_SECONDS + i), values[i]);
+        if (ret != ESP_OK) return ret;
+    }
+
+    uint8_t verify[ALARM_SIZE] = {};
+    ret = i2c_bus_read_bytes(g_device, REG_ALARM_SECONDS, verify, sizeof(verify));
+    if (ret != ESP_OK) return ret;
+    if (memcmp(values, verify, sizeof(values)) != 0) {
+        ESP_LOGE(TAG, "RTC Alarm 回读不一致");
+        return ESP_FAIL;
+    }
+
+    ret = i2c_bus_write_reg8(g_device, REG_CONTROL2, (control2 & ~CONTROL2_AF) | CONTROL2_AIE);
+    if (ret != ESP_OK) return ret;
+    Pcf85063AlarmStatus status = {};
+    ret = pcf85063_get_alarm_status(&status);
+    if (ret != ESP_OK) return ret;
+    if (!status.enabled) return ESP_FAIL;
+
+    ESP_LOGI(TAG, "RTC Alarm 已武装：%04u-%02u-%02u %02u:%02u:%02u CONTROL2=0x%02X",
+        time->year, time->month, time->day, time->hour, time->minute, time->second,
+        status.control2);
+    return ESP_OK;
 }
 
 esp_err_t pcf85063_init()
@@ -136,6 +226,7 @@ esp_err_t pcf85063_init()
     }
 
     g_ready = true;
+
     Pcf85063DateTime time = {};
     bool valid = false;
     ret = pcf85063_get_datetime(&time, &valid);

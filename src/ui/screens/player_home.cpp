@@ -98,7 +98,7 @@ static constexpr uint32_t kLauncherAccentRgb = 0xFF4FA3;
 static constexpr uint32_t kLauncherSelectedSectorRgb = 0x28E6F2;
 static constexpr uint32_t kLauncherBackdropRgb = 0x000000;
 static constexpr lv_opa_t kLauncherBackdropOpa = 142;
-static constexpr uint8_t kLauncherItemCount = 7U;
+static constexpr uint8_t kLauncherItemCount = 8U;
 
 // 圆环占屏幕中央 340x340；动画 progress 只负责选择 Flash I4 的预生成帧。
 // LVGL 对象仅保留命中几何/生命周期容器，实际 Launcher 图形不再由 LVGL DRAW_MAIN 绘制。
@@ -147,6 +147,7 @@ enum class LauncherIconKind : uint8_t {
     Picture,
     Ebook,
     Settings,
+    Clock,
 };
 
 enum class LauncherMotionState : uint8_t {
@@ -164,22 +165,23 @@ struct LauncherMenuItemDef {
     uint32_t idle_rgb;
     int8_t optical_x;
     int8_t optical_y;
-    // R.32：按 center_angle 预计算 sin/cos ×10000，动画每帧不再做 14 次 sinf/cosf。
+    // R.32：按 center_angle 预计算 sin/cos ×10000，动画每帧不再重复调用 sinf/cosf。
     int16_t unit_x_10000;
     int16_t unit_y_10000;
 };
 
-// 7 个扇区按约 51.4° 等距分布；扇区宽 46°，相邻之间保留暗缝。
+// 8 个扇区按 45° 等距分布；扇区宽 40°，相邻之间保留暗缝。
 // optical_x/y 只修正不同图形的“视觉重心”，不会改变扇区几何或触摸判定。
 static_assert(kLauncherItemCount == static_cast<uint8_t>(AppId::Count));
 static constexpr LauncherMenuItemDef kLauncherItems[kLauncherItemCount] = {
     {LauncherIconKind::Music,       AppId::Music,       "音乐",     180, 0x3C527F, -5,  0,     0, -10000},
-    {LauncherIconKind::Nsf,         AppId::Nsf,         "电子音流",  129, 0x334A78,  0,  0,  7771,  -6293},
-    {LauncherIconKind::MicSpectrum, AppId::MicSpectrum, "麦克风测试", 77, 0x2B426F, -2,  0,  9744,   2250},
-    {LauncherIconKind::Mjpg,        AppId::Video,       "视频",      26, 0x263D69,  0,  0,  4384,   8988},
-    {LauncherIconKind::Picture,     AppId::Picture,     "图片播放", 334, 0x233861,  0,  0, -4384,   8988},
-    {LauncherIconKind::Ebook,       AppId::Ebook,       "电子书",   283, 0x2A406C,  0,  0, -9744,   2250},
-    {LauncherIconKind::Settings,    AppId::Settings,    "设置",     231, 0x354B77,  0,  0, -7771,  -6293},
+    {LauncherIconKind::Nsf,         AppId::Nsf,         "电子音流",  135, 0x334A78,  0,  0,  7071,  -7071},
+    {LauncherIconKind::MicSpectrum, AppId::MicSpectrum, "麦克风测试", 90, 0x2B426F, -2,  0, 10000,      0},
+    {LauncherIconKind::Mjpg,        AppId::Video,       "视频",      45, 0x263D69,  0,  0,  7071,   7071},
+    {LauncherIconKind::Picture,     AppId::Picture,     "图片播放",   0, 0x233861,  0,  0,     0,  10000},
+    {LauncherIconKind::Ebook,       AppId::Ebook,       "电子书",   315, 0x2A406C,  0,  0, -7071,   7071},
+    {LauncherIconKind::Settings,    AppId::Settings,    "设置",     270, 0x354B77,  0,  0,-10000,      0},
+    {LauncherIconKind::Clock,       AppId::Clock,       "时钟",     225, 0x30466F,  0,  0, -7071,  -7071},
 };
 
 // R.35.1：播放页页面级手势继续统一用白名单过滤。
@@ -259,8 +261,8 @@ static bool g_launcher_frame_cache_active = false;
 static bool g_launcher_surface_lease_ready = false;
 static uint32_t g_launcher_surface_lease_track = UINT32_MAX;
 static uint32_t g_launcher_surface_lease_us = 0U;
-// I4 仍负责把 7 个扇区身份压在 Flash 中。纯 RGB565 路径只需要颜色 LUT；
-// index=0 直接保留从 dimmed Surface lease 拷入 DMA strip 的背景，8..14 仅在稀疏 AA 边缘 blend。
+// I4 仍负责把 8 个扇区身份压在 Flash 中。纯 RGB565 路径只需要颜色 LUT；
+// index=0 保留背景，1..8 为实色，9..14 仅为前 6 个扇区的 AA，15 为白色外圈图标。
 static uint16_t g_launcher_index_color565[16] = {};
 static uint8_t g_launcher_index_alpha[16] = {};
 // R46.0.65：pair LUT 只在 Launcher 展开期间需要。旧实现三张静态表常驻 2304B Internal；
@@ -1370,15 +1372,17 @@ static bool player_home_launcher_update_frame_lut()
     memset(g_launcher_index_color565, 0, sizeof(g_launcher_index_color565));
     memset(g_launcher_index_alpha, 0, sizeof(g_launcher_index_alpha));
 
-    // 模板索引：0=透明；1..7=扇区实色；8..14=对应扇区AA边缘；15=白色外圈图标。
+    // 0=透明；1..8=实色；9..14=前6项AA；第6/7项AA直接复用自身实色；15=白色外圈图标。
     for (uint8_t i = 0; i < kLauncherItemCount; ++i) {
         const uint32_t rgb =
             i == g_launcher_selected_index ? kLauncherSelectedSectorRgb : kLauncherItems[i].idle_rgb;
         const uint16_t c565 = lv_color_to_u16(lv_color_hex(rgb));
         g_launcher_index_color565[1U + i] = c565;
         g_launcher_index_alpha[1U + i] = LV_OPA_COVER;
-        g_launcher_index_color565[8U + i] = c565;
-        g_launcher_index_alpha[8U + i] = kLauncherSectorAaOpa;
+        if (i < 6U) {
+            g_launcher_index_color565[9U + i] = c565;
+            g_launcher_index_alpha[9U + i] = kLauncherSectorAaOpa;
+        }
     }
     g_launcher_index_color565[15U] = lv_color_to_u16(lv_color_hex(0xF8FAFF));
     g_launcher_index_alpha[15U] = LV_OPA_COVER;
@@ -1580,6 +1584,12 @@ static void player_home_launcher_raster_icon(
         case LauncherIconKind::Settings:
             dot(0,0,10); line(0,-18,0,-11); line(0,11,0,18); line(-18,0,-11,0); line(11,0,18,0);
             line(-13,-13,-8,-8); line(8,8,13,13); line(13,-13,8,-8); line(-8,8,-13,13);
+            break;
+        case LauncherIconKind::Clock:
+            line(0,-17,9,-15); line(9,-15,15,-9); line(15,-9,17,0); line(17,0,15,9);
+            line(15,9,9,15); line(9,15,0,17); line(0,17,-9,15); line(-9,15,-15,9);
+            line(-15,9,-17,0); line(-17,0,-15,-9); line(-15,-9,-9,-15); line(-9,-15,0,-17);
+            line(0,0,0,-10); line(0,0,8,5); dot(0,0,4);
             break;
     }
 }
@@ -5053,7 +5063,7 @@ esp_err_t player_home_launcher_shared_render_i4(
             ? kLauncherSelectedSectorRgb
             : kLauncherItems[i].idle_rgb;
         palette[1U + i] = lv_color_to_32(lv_color_hex(rgb), LV_OPA_COVER);
-        palette[8U + i] = lv_color_to_32(lv_color_hex(rgb), kLauncherSectorAaOpa);
+        if (i < 6U) palette[9U + i] = lv_color_to_32(lv_color_hex(rgb), kLauncherSectorAaOpa);
     }
     palette[15U] = lv_color_to_32(lv_color_hex(0xF8FAFF), LV_OPA_COVER);
     memcpy(buffer, palette, sizeof(palette));
@@ -5209,6 +5219,11 @@ static void player_home_launcher_shared_i2_icon(
         case LauncherIconKind::Settings:
             dot(0,0,10); line(0,-18,0,-11); line(0,11,0,18); line(-18,0,-11,0); line(11,0,18,0);
             line(-13,-13,-8,-8); line(8,8,13,13); line(13,-13,8,-8); line(-8,8,-13,13); break;
+        case LauncherIconKind::Clock:
+            line(0,-17,9,-15); line(9,-15,15,-9); line(15,-9,17,0); line(17,0,15,9);
+            line(15,9,9,15); line(9,15,0,17); line(0,17,-9,15); line(-9,15,-15,9);
+            line(-15,9,-17,0); line(-17,0,-15,-9); line(-15,-9,-9,-15); line(-9,-15,0,-17);
+            line(0,0,0,-10); line(0,0,8,5); dot(0,0,4); break;
     }
 }
 

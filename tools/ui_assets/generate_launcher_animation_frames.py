@@ -14,17 +14,18 @@ COLLAPSED_WIDTH=20
 RING_WIDTH=70
 COLLAPSED_ICON_R=24
 ICON_R=115
-HALF_SPAN=23
+HALF_SPAN=20
 OUTER_ICON_DELAY=140
 # icon kind, angle, optical x/y, unit x/y x10000
 ITEMS=[
 ('Music',180,-5,0,0,-10000),
-('Nsf',129,0,0,7771,-6293),
-('MicSpectrum',77,-2,0,9744,2250),
-('Mjpg',26,0,0,4384,8988),
-('Picture',334,0,0,-4384,8988),
-('Ebook',283,0,0,-9744,2250),
-('Settings',231,0,0,-7771,-6293),
+('Nsf',135,0,0,7071,-7071),
+('MicSpectrum',90,-2,0,10000,0),
+('Mjpg',45,0,0,7071,7071),
+('Picture',0,0,0,0,10000),
+('Ebook',315,0,0,-7071,7071),
+('Settings',270,0,0,-10000,0),
+('Clock',225,0,0,-7071,-7071),
 ]
 
 # high-res coordinates at subpixel centers, in base-pixel units
@@ -90,6 +91,12 @@ def draw_icon(mask, kind, cx, cy, scale_percent):
     elif kind=='Settings':
         dot(0,0,10)
         for a in [(0,-18,0,-11),(0,11,0,18),(-18,0,-11,0),(11,0,18,0),(-13,-13,-8,-8),(8,8,13,13),(13,-13,8,-8),(-8,8,-13,13)]: line(*a)
+    elif kind=='Clock':
+        for a in [(0,-17,9,-15),(9,-15,15,-9),(15,-9,17,0),(17,0,15,9),
+                  (15,9,9,15),(9,15,0,17),(0,17,-9,15),(-9,15,-15,9),
+                  (-15,9,-17,0),(-17,0,-15,-9),(-15,-9,-9,-15),(-9,-15,0,-17),
+                  (0,0,0,-10),(0,0,8,5)]: line(*a)
+        dot(0,0,4)
     return np.array(img,dtype=np.uint8)
 
 def frame_indices(p):
@@ -104,10 +111,10 @@ def frame_indices(p):
     for i,(_,ang,*_) in enumerate(ITEMS):
         hi=((R>=inner)&(R<=outer)&(angle_dist(ANG,ang)<=HALF_SPAN)).astype(np.uint8)
         cov=hi.reshape(H,SS,W,SS).mean(axis=(1,3))
-        # AA level index is 8+i, opaque is 1+i
+        # 1..8为实色；9..14仅前6项AA；第6/7项AA直接复用自身实色。
         aa=(cov>0.0)&(cov<0.72)
         solid=cov>=0.72
-        out[aa]=8+i
+        out[aa]=9+i if i<6 else 1+i
         out[solid]=1+i
     # outer icons, same animation geometry as R.32
     ip=0 if p<=OUTER_ICON_DELAY else ((p-OUTER_ICON_DELAY)*PROGRESS_MAX)//(PROGRESS_MAX-OUTER_ICON_DELAY)

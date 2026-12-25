@@ -13,6 +13,7 @@ enum class AppId : uint8_t {
     Picture,
     Ebook,
     Settings,
+    Clock,
     Count,
     None = 0xFF,
 };
@@ -45,7 +46,7 @@ struct AppDescriptor {
     AppLifecycle lifecycle = {};
 };
 
-// 初始化固定 7 槽注册表，并把现有播放器主页作为已存在的 Music Foreground 接管。
+// 初始化固定 8 槽注册表，并把现有播放器主页作为已存在的 Music Foreground 接管。
 // 不创建任务、不分配堆内存，也不调用 Music 的旧 UI/Audio 初始化路径。
 esp_err_t app_manager_init();
 bool app_manager_is_ready();

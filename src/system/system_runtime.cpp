@@ -1,5 +1,4 @@
 #include "system_runtime.h"
-
 #include "esp_err.h"
 #include "esp_log.h"
 
@@ -7,6 +6,7 @@
 #include "app_manager.h"
 #include "music_app_adapter.h"
 #include "settings_app.h"
+#include "clock_app.h"
 #include "ebook_app.h"
 #include "visual_music_app.h"
 #include "mic_spectrum_app.h"
@@ -20,6 +20,7 @@
 #include "power_service.h"
 #include "gpio0_service.h"
 #include "device_settings.h"
+#include "clock_service.h"
 #include "ble_remote_service.h"
 #include "wifi_service.h"
 #include "nas_catalog_service.h"
@@ -175,6 +176,7 @@ void system_runtime_update()
     }
     if (g_background_start_attempted) {
         wifi_service_update();
+        clock_service_update();
         ble_remote_service_update();
         runtime_boot_nas_sync_update();
         runtime_optional_service_health_update();
@@ -332,6 +334,7 @@ void system_runtime_update()
     }
 
     wifi_service_update();
+    clock_service_update();
     ble_remote_service_update();
 
     const esp_err_t settings_ret = app_ret == ESP_OK
@@ -340,6 +343,13 @@ void system_runtime_update()
     if (settings_ret != ESP_OK) {
         ESP_LOGW(TAG, "Settings APP 注册失败：%s；Launcher仍保持选择但不会进入",
             esp_err_to_name(settings_ret));
+    }
+    const esp_err_t clock_ret = app_ret == ESP_OK
+        ? clock_app_register()
+        : ESP_ERR_INVALID_STATE;
+    if (clock_ret != ESP_OK) {
+        ESP_LOGW(TAG, "Clock APP 注册失败：%s；Launcher仍保持选择但不会进入",
+            esp_err_to_name(clock_ret));
     }
 
     const esp_err_t battery_ret = battery_service_init();

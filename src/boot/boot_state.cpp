@@ -16,7 +16,7 @@
 #include "i2c_bus.h"
 #include "cst820.h"
 #include "qmi8658.h"
-#include "pcf85063.h"
+#include "clock_service.h"
 #include "audio_service.h"
 #include "sdcard.h"
 #include "display.h"
@@ -597,12 +597,15 @@ static void boot_state_update()
         case BootState::InitRtc:
         {
             const esp_err_t rtc_ret = pcf85063_init();
-            if (rtc_ret != ESP_OK) {
+            // 必须先记录 AF/AIE，再清中断；不能在驱动初始化时提前丢掉唤醒证据。
+            const esp_err_t clock_ret = clock_service_init();
+            if (rtc_ret != ESP_OK || clock_ret != ESP_OK) {
+                const esp_err_t issue_ret = rtc_ret != ESP_OK ? rtc_ret : clock_ret;
                 boot_record_issue(
                     BootFailureLevel::Optional,
                     BootIssue::RtcUnavailable,
-                    rtc_ret,
-                    "PCF85063 不可用，AOD 时钟显示为 --:--:--"
+                    issue_ret,
+                    "PCF85063 不可用，时钟与定时开机功能降级"
                 );
             }
 
