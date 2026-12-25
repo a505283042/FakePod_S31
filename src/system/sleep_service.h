@@ -22,3 +22,7 @@ bool      sleep_service_set_timer_minutes(uint8_t minutes); // 设置档位并�
 void      sleep_service_notify_user_activity(void); // 电源键/辅助键/触摸等用户活动时重置计时
 void      sleep_service_update(void);           // 系统循环每轮调用：检查是否到点
 void      sleep_service_reset_timer(void);      // 重置计时，避免刚启用就触发
+
+// 立即执行一次完整软件关机：显示动画、保存现场、关闭外设，再由 AXP2101 断电。
+// 正常不会返回；若 PMU 未断电则返回错误并恢复界面，允许再次发起关机。
+esp_err_t sleep_service_power_off_now(void);

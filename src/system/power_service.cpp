@@ -7,8 +7,6 @@
 #include "lvgl.h"
 
 #include "axp2101.h"
-#include "audio_service.h"
-#include "persistent_state.h"
 #include "player/player_control.h"
 #include "device_settings.h"
 #include "screen_lock_simple.h"
@@ -21,10 +19,11 @@ static const char *TAG = "电源";
 
 // ESP32-S31 硬件：K2 直接接 AXP2101 PWRKEY，主控无独立 GPIO。
 // 短按/长按事件由 AXP2101 中断上报，system_loop 每轮轮询寄存器（内部限频 50ms）。
-// 关机时序由 PMU 自行完成，固件在长按事件时尽快静音收尾并显式保存 NVS。
+// 关机时序由固件接管：AXP2101 在 2.5 秒长按时上报事件，随后用户可松手。
+// 软件完成关机动画与安全收尾后主动命令 PMU 断电，6 秒硬断电仅作为兜底。
 static constexpr TickType_t POWER_KEY_POLL_INTERVAL = pdMS_TO_TICKS(50);
 
-// AXP2101 的 PWRKEY 长按中断在按住约 1 秒时上报。上电时用户可能仍按着开机键，
+// AXP2101 的 PWRKEY 长按中断配置为按住 2.5 秒时上报。上电时用户可能仍按着开机键，
 // 因此在 READY 后的短时间内忽略事件，避免把“开机长按”误判为关机保存请求。
 static constexpr TickType_t POWER_KEY_BOOT_GUARD_TICKS = pdMS_TO_TICKS(2000);
 
@@ -80,37 +79,8 @@ static void power_handle_short_press()
 
 static void power_handle_long_press()
 {
-    PersistentStateStatus status = {};
-    (void)persistent_state_get_status(&status);
-    ESP_LOGI(TAG, "电源键长按：dirty=0x%08lX，开始音频静音收尾 + 显式NVS保存",
-        static_cast<unsigned long>(status.dirty_bits));
-
-    // PMU 后续会自行断电。确认关机意图后立即异步提交 Stop，
-    // 让 AudioTask 与 NVS flush 并行执行淡出 -> DAC soft mute -> 零PCM -> 耳放掉电。
-    // 这里不 wait，优先把时间留给 Flash 保存。
-    if (!audio_service_stop(false)) {
-        ESP_LOGW(TAG, "关机音频安全收尾提交失败；继续优先保存NVS");
-    } else {
-        ESP_LOGI(TAG, "关机音频安全收尾已提交：AudioTask后台执行pop-free Stop");
-    }
-
-    const TickType_t flush_begin = xTaskGetTickCount();
-    const esp_err_t ret = persistent_state_flush();
-    const uint32_t flush_ms = static_cast<uint32_t>(
-        (xTaskGetTickCount() - flush_begin) * portTICK_PERIOD_MS
-    );
-
-    if (ret == ESP_OK) {
-        PersistentStateStatus after = {};
-        (void)persistent_state_get_status(&after);
-        ESP_LOGI(TAG, "关机NVS保存完成：耗时=%lums remaining_dirty=0x%08lX；等待PMU断电",
-            static_cast<unsigned long>(flush_ms),
-            static_cast<unsigned long>(after.dirty_bits));
-    } else {
-        ESP_LOGE(TAG, "关机NVS保存失败：耗时=%lums %s；仍等待PMU断电",
-            static_cast<unsigned long>(flush_ms),
-            esp_err_to_name(ret));
-    }
+    ESP_LOGW(TAG, "电源键长按2.5秒：开始软件关机，松手不会取消");
+    (void)sleep_service_power_off_now();
 }
 
 esp_err_t power_service_init()
@@ -131,7 +101,7 @@ esp_err_t power_service_init()
     g_ready = true;
 
     ESP_LOGI(TAG,
-        "电源键就绪：AXP2101 短按/长按事件，长按触发NVS保存，上电%dms内忽略事件",
+        "电源键就绪：AXP2101 短按/2.5秒长按事件，长按显示动画后软件断电，上电%dms内忽略事件",
         static_cast<int>(POWER_KEY_BOOT_GUARD_TICKS * portTICK_PERIOD_MS));
     return ESP_OK;
 }

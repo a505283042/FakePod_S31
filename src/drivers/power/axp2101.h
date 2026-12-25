@@ -30,7 +30,7 @@ int axp2101_battery_mv(void);
 // 电池电量（0~100）；读取失败返回 -1
 int axp2101_battery_percent(void);
 
-// 读取并清除一次电源按键事件（短按 / 长按）
+// 读取并清除一次电源按键事件（短按 / 2.5 秒长按）
 axp2101_pwrkey_event_t axp2101_take_pwrkey_event(void);
 
 // 清除 PMU 中断状态

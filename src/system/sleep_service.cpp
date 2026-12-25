@@ -12,12 +12,16 @@
 #include "ble_remote_service.h"
 #include "usb_storage_service.h"
 #include "display.h"
+#include "screen_lock_simple.h"
+#include "font/font_manager.h"
 
 static const char *TAG = "sleep_svc";
 
 static bool     g_ready = false;
 static uint32_t g_last_activity_tick = 0;   // 最近一次用户活动的 tick
 static bool     g_entering = false;         // 防止重入
+static lv_obj_t *g_shutdown_ui = nullptr;
+static constexpr uint32_t SHUTDOWN_ANIMATION_MIN_MS = 1500U;
 
 // 运行时档位（不存 NVS）：关机 / 复位后 RAM 丢失，定时自动失效（一次性）。
 static uint8_t  g_sleep_timer_minutes = 0U;
@@ -74,11 +78,59 @@ void sleep_service_reset_timer(void)
     g_last_activity_tick = now_ms();
 }
 
-// 关机前收尾：停音频 → 关 Wi-Fi → 关 BLE → 关屏 → 保存现场。
+static void shutdown_ui_show(void)
+{
+    // AOD/熄屏状态下也要让用户看到明确的关机反馈。
+    screen_lock_simple_set_power(ScreenPowerNormal);
+    if (!lvgl_port_lock(300)) {
+        ESP_LOGW(TAG, "关机动画获取LVGL锁超时；继续执行安全断电");
+        return;
+    }
+
+    g_shutdown_ui = lv_obj_create(lv_screen_active());
+    lv_obj_remove_style_all(g_shutdown_ui);
+    lv_obj_set_size(g_shutdown_ui, LV_PCT(100), LV_PCT(100));
+    lv_obj_set_pos(g_shutdown_ui, 0, 0);
+    lv_obj_set_style_bg_color(g_shutdown_ui, lv_color_hex(0x000000), 0);
+    lv_obj_set_style_bg_opa(g_shutdown_ui, LV_OPA_COVER, 0);
+    lv_obj_add_flag(g_shutdown_ui, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_remove_flag(g_shutdown_ui, LV_OBJ_FLAG_SCROLLABLE);
+
+    lv_obj_t *spinner = lv_spinner_create(g_shutdown_ui);
+    lv_obj_set_size(spinner, 120, 120);
+    lv_obj_align(spinner, LV_ALIGN_CENTER, 0, -30);
+    lv_spinner_set_anim_params(spinner, 900U, 60U);
+    lv_obj_set_style_arc_color(spinner, lv_color_hex(0x202838), 0);
+    lv_obj_set_style_arc_color(spinner, lv_color_hex(0xA8B8D8), LV_PART_INDICATOR);
+    lv_obj_set_style_arc_width(spinner, 5, 0);
+    lv_obj_set_style_arc_width(spinner, 5, LV_PART_INDICATOR);
+
+    lv_obj_t *label = lv_label_create(g_shutdown_ui);
+    lv_label_set_text(label, "正在关机");
+    lv_obj_set_style_text_font(label, font_manager_get_ui_font(), 0);
+    lv_obj_set_style_text_color(label, lv_color_hex(0xDDE3EF), 0);
+    lv_obj_align(label, LV_ALIGN_CENTER, 0, 75);
+    lv_obj_move_foreground(g_shutdown_ui);
+    lvgl_port_unlock();
+}
+
+static void shutdown_ui_hide(void)
+{
+    if (lvgl_port_lock(300)) {
+        if (g_shutdown_ui != nullptr) {
+            lv_obj_delete(g_shutdown_ui);
+            g_shutdown_ui = nullptr;
+        }
+        lvgl_port_unlock();
+    }
+    screen_lock_simple_set_power(ScreenPowerNormal);
+}
+
+// 关机前收尾：停音频 → 关 Wi-Fi → 关 BLE → 保存现场。
 // 全部为尽力而为：任一步超时都继续往下走到 PMIC 断电，避免设备被卡在半关机状态。
 static void shutdown_before_power_off(void)
 {
-    // 1) 音频：等待 pop-free 安全停止
+    // 1) 音频：等待 pop-free 安全停止；关机动画由独立 LVGL 任务持续刷新。
     audio_service_stop(true);
 
     // 2) Wi-Fi：异步停，轮询到释放射频或超时
@@ -99,8 +151,27 @@ static void shutdown_before_power_off(void)
         vTaskDelay(pdMS_TO_TICKS(80));
     }
 
-    // 4) 显示：让 CO5300 面板进入休眠（SLPIN），避免断电前亮屏电流冲击。
-    //    尽量拿 LVGL 锁避免与刷新任务抢 SPI；拿不到也直接下发（马上要断电）。
+    // 4) 保存现场（音量 / 循环模式 / 选曲），开机冷启动时由 persistent_state 恢复
+    (void)persistent_state_flush();
+}
+
+esp_err_t sleep_service_power_off_now(void)
+{
+    if (g_entering) return ESP_ERR_INVALID_STATE;
+    g_entering = true;
+
+    const uint32_t shutdown_begin_ms = now_ms();
+    ESP_LOGW(TAG, "开始软件关机：保存现场后通过 AXP2101 关断电源，按电源键重新开机");
+    shutdown_ui_show();
+    shutdown_before_power_off();
+
+    // 即使无线服务已经关闭，也保留一段完整、可感知的关机动画。
+    const uint32_t elapsed_ms = now_ms() - shutdown_begin_ms;
+    if (elapsed_ms < SHUTDOWN_ANIMATION_MIN_MS) {
+        vTaskDelay(pdMS_TO_TICKS(SHUTDOWN_ANIMATION_MIN_MS - elapsed_ms));
+    }
+
+    // 动画结束后让 CO5300 进入 SLPIN，避免断电前亮屏电流冲击。
     if (lvgl_port_lock(300)) {
         display_set_output_enabled(false);
         lvgl_port_unlock();
@@ -108,32 +179,21 @@ static void shutdown_before_power_off(void)
         display_set_output_enabled(false);
     }
 
-    // 5) 保存现场（音量 / 循环模式 / 选曲），开机冷启动时由 persistent_state 恢复
-    (void)persistent_state_flush();
-}
-
-static void enter_power_off(void)
-{
-    if (g_entering) return;
-    g_entering = true;
-
-    ESP_LOGW(TAG, "触发睡眠关机：保存现场后通过 AXP2101 关断电源，按电源键重新开机");
-
-    shutdown_before_power_off();
-
-    // 给 NVS 落盘与面板 SLEEPIN 留出时间，再断电，避免写 flash 途中掉电
+    // 给 NVS 落盘与面板 SLEEPIN 留出时间，再断电，避免写 flash 途中掉电。
     vTaskDelay(pdMS_TO_TICKS(300));
-
-    const esp_err_t ret = axp2101_power_off();
+    esp_err_t ret = axp2101_power_off();
     if (ret != ESP_OK) {
-        ESP_LOGE(TAG, "软件关机命令失败(%s)：PMU 未断电，稍后重试", esp_err_to_name(ret));
+        ESP_LOGE(TAG, "软件关机命令失败(%s)：恢复界面，可再次长按关机", esp_err_to_name(ret));
     } else {
-        ESP_LOGE(TAG, "软件关机命令已下发，但系统仍在运行：PMU 未执行断电");
+        ESP_LOGE(TAG, "软件关机命令已下发，但系统仍在运行：恢复界面并允许重试");
+        ret = ESP_ERR_INVALID_STATE;
     }
 
-    // 正常不应返回；返回说明 PMU 未断电，重置状态避免立刻再次触发
+    // 正常不会执行到这里；PMU 未断电时恢复界面，避免设备卡在黑屏。
     g_entering = false;
     g_last_activity_tick = now_ms();
+    shutdown_ui_hide();
+    return ret;
 }
 
 void sleep_service_update(void)
@@ -151,6 +211,6 @@ void sleep_service_update(void)
     const uint32_t idle_ms = now_ms() - g_last_activity_tick;
     const uint32_t threshold_ms = (uint32_t)minutes * 60U * 1000U;
     if (idle_ms >= threshold_ms) {
-        enter_power_off();
+        (void)sleep_service_power_off_now();
     }
 }

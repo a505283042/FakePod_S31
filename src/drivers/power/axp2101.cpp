@@ -22,6 +22,7 @@ constexpr uint8_t REG_INTSTS2 = 0x49;
 constexpr uint8_t REG_INTSTS3 = 0x4A;
 constexpr uint8_t REG_BAT_DET_CTRL = 0x68;
 constexpr uint8_t REG_BAT_PERCENT = 0xA4;
+constexpr uint8_t REG_IRQ_OFF_ON_LEVEL_CTRL = 0x27;
 // 软件关机命令（AXP2101 与 XPowersLib 一致：0x10 写 0x01 触发 PMU 断电）
 constexpr uint8_t REG_POWER_OFF = 0x10;
 constexpr uint8_t POWER_OFF_CMD = 0x01;
@@ -32,6 +33,9 @@ constexpr uint8_t STATUS1_BAT_PRESENT = 1U << 3;
 // INTEN2/INTSTS2：bit2 = 电源键长按，bit3 = 电源键短按
 constexpr uint8_t INT2_PWRKEY_LONG = 1U << 2;
 constexpr uint8_t INT2_PWRKEY_SHORT = 1U << 3;
+constexpr uint8_t IRQ_LEVEL_MASK = 0x30;
+constexpr uint8_t IRQ_LEVEL_2S5 = 0x30;
+// OFFLEVEL 保持 6 秒硬断电兜底；软件流程在 2.5 秒长按中断后接管。
 
 // 电池电压 ADC：13bit，单位 mV（高 5 位 + 低 8 位）
 constexpr uint8_t BAT_VOLT_H_MASK = 0x1F;
@@ -104,6 +108,20 @@ esp_err_t axp2101_init()
         return ESP_ERR_NOT_FOUND;
     }
 
+    // IRQLEVEL=2.5 秒：到达阈值后 ESP32 接管软件关机，用户随后可以松手。
+    // 只修改 bit5:4，保留 ONLEVEL 与 6 秒 OFFLEVEL 硬断电配置。
+    uint8_t key_timing = 0;
+    ret = read_reg(REG_IRQ_OFF_ON_LEVEL_CTRL, &key_timing);
+    if (ret == ESP_OK) {
+        key_timing = static_cast<uint8_t>((key_timing & ~IRQ_LEVEL_MASK) | IRQ_LEVEL_2S5);
+        ret = write_reg(REG_IRQ_OFF_ON_LEVEL_CTRL, key_timing);
+    }
+    if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "电源键2.5秒长按配置失败：%s", esp_err_to_name(ret));
+        (void)i2c_bus_remove_device(&g_device);
+        return ret;
+    }
+
     // 打开电池电压 ADC 与电池在位检测
     ret = set_bits(REG_ADC_CHANNEL_CTRL, 0x01);
     if (ret != ESP_OK) {
@@ -131,7 +149,7 @@ esp_err_t axp2101_init()
     }
 
     g_ready = true;
-    ESP_LOGI(TAG, "AXP2101 就绪：I2C0 0x%02X，电源键短按/长按中断已使能",
+    ESP_LOGI(TAG, "AXP2101 就绪：I2C0 0x%02X，短按/2.5秒长按中断已使能，6秒硬断电保留",
         FAKEPOD_ADDR_AXP2101);
     return ESP_OK;
 }
