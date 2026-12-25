@@ -479,6 +479,12 @@ static const char *lyrics_view_language_name(LyricsDisplayMode mode)
     }
 }
 
+// 只有原文一种内容时没有任何可切换项，按钮只做灰色说明，不弹类型列表。
+static bool lyrics_view_modes_switchable(uint16_t modes)
+{
+    return (modes & ~lyrics_mode_bit(LyricsDisplayMode::Original)) != 0U;
+}
+
 static void lyrics_view_language_menu_close()
 {
     if (!g_language_menu) return;
@@ -503,11 +509,12 @@ static void lyrics_view_language_select_cb(lv_event_t *event)
 static void lyrics_view_language_button_cb(lv_event_t *event)
 {
     if (!event || lv_event_get_code(event) != LV_EVENT_CLICKED ||
-        lyrics_view_click_suppressed() || !g_language_modes || bt_audio_avrc_is_sink_mode()) return;
+        lyrics_view_click_suppressed() || !lyrics_view_modes_switchable(g_language_modes) ||
+        bt_audio_avrc_is_sink_mode()) return;
     if (g_language_menu) { lyrics_view_language_menu_close(); return; }
     lyrics_view_overlay_hide();
     lyrics_view_timer_cb(nullptr);
-    if (!g_language_modes) return;
+    if (!lyrics_view_modes_switchable(g_language_modes)) return;
     // A compact drop-down; unavailable semantic modes are visible but disabled.
     g_language_menu = lv_obj_create(g_root);
     if (!g_language_menu) return;
@@ -522,6 +529,28 @@ static void lyrics_view_language_button_cb(lv_event_t *event)
     lv_obj_add_flag(g_language_menu,LV_OBJ_FLAG_CLICKABLE);
     lv_obj_add_event_cb(g_language_menu,lyrics_view_control_capture_cb,LV_EVENT_ALL,nullptr);
 
+    // 弹窗从屏幕顶部一直铺到左下角切换按钮上方：边框高度固定，行高随类型数量自适应，
+    // 类型较少时每行间距自然更宽松。
+    static constexpr int32_t kMenuTop = 10;
+    static constexpr int32_t kMenuBottom = 396;   // 切换按钮顶部 404 之上留 8px
+    // 与左下角切换按钮左边缘对齐且同宽，整体像一条从按钮往上撑到顶部的竖列。
+    static constexpr int32_t kMenuLeft = 18;
+    static constexpr int32_t kMenuWidth = 176;
+    const int32_t menu_height = kMenuBottom - kMenuTop;
+
+    int32_t row_count = 0;
+    for (uint8_t value = 0; value < static_cast<uint8_t>(LyricsDisplayMode::Count); ++value) {
+        const auto mode = static_cast<LyricsDisplayMode>(value);
+        if (value >= static_cast<uint8_t>(LyricsDisplayMode::Alternate1) &&
+            (g_language_modes & lyrics_mode_bit(mode)) == 0U) continue;
+        ++row_count;
+    }
+    int32_t row_height = row_count > 0 ? menu_height / row_count : menu_height;
+    if (row_height > 64) row_height = 64;
+    if (row_height < 34) row_height = 34;
+    const int32_t first_row_y =
+        (menu_height - row_height * row_count) / 2 + 3;
+
     int32_t row = 0;
     for (uint8_t value = 0; value < static_cast<uint8_t>(LyricsDisplayMode::Count); ++value) {
         const auto mode = static_cast<LyricsDisplayMode>(value);
@@ -530,8 +559,8 @@ static void lyrics_view_language_button_cb(lv_event_t *event)
         lv_obj_t *button = lv_button_create(g_language_menu);
         if (!button) { lyrics_view_language_menu_close(); return; }
         ui_common_lock_object(button);
-        lv_obj_set_pos(button,6,4+row*34);
-        lv_obj_set_size(button,260,32);
+        lv_obj_set_pos(button,7,first_row_y+row*row_height);
+        lv_obj_set_size(button,kMenuWidth-14,row_height-6);
         lv_obj_set_style_radius(button,7,0);
         lv_obj_set_style_border_width(button,0,0);
         lv_obj_set_style_shadow_width(button,0,0);
@@ -551,8 +580,9 @@ static void lyrics_view_language_button_cb(lv_event_t *event)
         else lv_obj_add_state(button,LV_STATE_DISABLED);
         ++row;
     }
-    lv_obj_set_size(g_language_menu,274,8+row*34);
-    lv_obj_align(g_language_menu,LV_ALIGN_TOP_MID,0,115);
+    // 弹窗边框固定撑到屏幕顶部，行高已在上面按类型数量算好。
+    lv_obj_set_size(g_language_menu,kMenuWidth,menu_height);
+    lv_obj_align(g_language_menu,LV_ALIGN_TOP_LEFT,kMenuLeft,kMenuTop);
     lv_obj_move_foreground(g_language_menu);
     screen_lock_simple_raise();
 }
@@ -621,19 +651,23 @@ static void lyrics_view_language_sync(const LyricsWindowSnapshot *window)
         g_language_effective = mode;
     }
     if (!g_language_button || !g_language_label) return;
+    // 只有原文时没有可切换内容：按钮直接写明“仅原文”，保持灰态且不弹列表。
+    const bool switchable = lyrics_view_modes_switchable(available);
     char page_text[48]={};
     if (manual) snprintf(page_text,sizeof(page_text),"未同步 %lu/%lu",
         static_cast<unsigned long>(g_manual_page+1U),static_cast<unsigned long>(g_manual_pages));
-    const char *text = manual ? page_text : lyrics_view_language_name(mode);
+    const char *text = manual ? page_text
+        : (switchable ? lyrics_view_language_name(mode) : "仅原文");
     lyrics_view_label_set_text_if_changed(g_language_label,text);
     const bool disabled = lv_obj_has_state(g_language_button,LV_STATE_DISABLED);
-    if (available && disabled) lv_obj_remove_state(g_language_button,LV_STATE_DISABLED);
-    else if (!available && !disabled) lv_obj_add_state(g_language_button,LV_STATE_DISABLED);
-    // Bluetooth has a different, single mobile lyric stream; hide local selector.
-    const bool hide = bt_audio_avrc_is_sink_mode();
-    const bool hidden = lv_obj_has_flag(g_language_button,LV_OBJ_FLAG_HIDDEN);
-    if (hide && !hidden) lv_obj_add_flag(g_language_button,LV_OBJ_FLAG_HIDDEN);
-    else if (!hide && hidden) lv_obj_remove_flag(g_language_button,LV_OBJ_FLAG_HIDDEN);
+    if (switchable && disabled) {
+        lv_obj_remove_state(g_language_button,LV_STATE_DISABLED);
+        lv_obj_set_style_text_color(g_language_label,lv_color_hex(0xD5DFE8),0);
+    } else if (!switchable && !disabled) {
+        // 无可切换项时保持灰色常驻，点击不再展开类型列表。
+        lv_obj_add_state(g_language_button,LV_STATE_DISABLED);
+        lv_obj_set_style_text_color(g_language_label,lv_color_hex(0x646D78),0);
+    }
 }
 
 static uint32_t lyrics_view_current_track()
@@ -1593,20 +1627,23 @@ void lyrics_view_create(lv_obj_t *screen)
     g_language_button = lv_button_create(g_root);
     if (g_language_button) {
         ui_common_lock_object(g_language_button);
-        lv_obj_set_size(g_language_button,204,28);
-        lv_obj_align(g_language_button,LV_ALIGN_TOP_MID,0,85);
-        lv_obj_set_style_radius(g_language_button,14,0);
+        // 歌词切换移到左下角，并放大视觉与触摸区域，方便单手点按。
+        lv_obj_set_size(g_language_button,176,46);
+        lv_obj_align(g_language_button,LV_ALIGN_BOTTOM_LEFT,18,-10);
+        lv_obj_set_ext_click_area(g_language_button,8);
+        lv_obj_set_style_radius(g_language_button,23,0);
         lv_obj_set_style_bg_color(g_language_button,lv_color_hex(0x202C38),0);
         lv_obj_set_style_bg_opa(g_language_button,LV_OPA_COVER,0);
         lv_obj_set_style_shadow_width(g_language_button,0,0);
         lv_obj_set_style_pad_all(g_language_button,0,0);
-        lv_obj_set_style_bg_color(g_language_button,lv_color_hex(0x10151C),LV_STATE_DISABLED);
+        // 不可切换时就地显示灰色按钮，不做隐藏也不展开列表。
+        lv_obj_set_style_bg_color(g_language_button,lv_color_hex(0x1A2129),LV_STATE_DISABLED);
         g_language_label = lv_label_create(g_language_button);
         lv_obj_add_state(g_language_button,LV_STATE_DISABLED);
         if (g_language_label) {
             ui_common_lock_object(g_language_label);
             lv_obj_set_style_text_font(g_language_label,font_manager_get_ui_font(),0);
-            lv_obj_set_style_text_color(g_language_label,lv_color_hex(0xD5DFE8),0);
+            lv_obj_set_style_text_color(g_language_label,lv_color_hex(0x646D78),0);
             lv_label_set_text(g_language_label,"原文");
             lv_obj_center(g_language_label);
             lv_obj_add_event_cb(g_language_button,lyrics_view_control_capture_cb,LV_EVENT_ALL,nullptr);
@@ -1620,8 +1657,10 @@ void lyrics_view_create(lv_obj_t *screen)
     lv_label_set_long_mode(g_status, LV_LABEL_LONG_WRAP);
     lv_obj_align(g_status, LV_ALIGN_CENTER, 0, 22);
 
-    g_time = lyrics_view_create_label(g_root, "0:00 / 0:00", lv_color_hex(0x737C88), 300, 30);
-    lv_obj_align(g_time, LV_ALIGN_BOTTOM_MID, 0, -20);
+    // 右下角常驻显示“已播放 / 总时长”，与左下角的歌词切换同一行。
+    g_time = lyrics_view_create_label(g_root, "0:00 / 0:00", lv_color_hex(0x737C88), 200, 30);
+    lv_obj_set_style_text_align(g_time, LV_TEXT_ALIGN_RIGHT, 0);
+    lv_obj_align(g_time, LV_ALIGN_BOTTOM_RIGHT, -18, -18);
 
     // P1.4.3：歌词专用底部轻量 Overlay。只覆盖底部，不压暗整页歌词。
     g_control_overlay = lv_obj_create(g_root);
