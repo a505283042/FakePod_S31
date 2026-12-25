@@ -1,5 +1,6 @@
 #include "system_runtime.h"
 #include "esp_err.h"
+#include "esp_system.h"
 #include "esp_log.h"
 
 #include "audio_service.h"
@@ -19,6 +20,7 @@
 #include "lyrics/lyrics_service.h"
 #include "power_service.h"
 #include "gpio0_service.h"
+#include "player_control.h"
 #include "device_settings.h"
 #include "clock_service.h"
 #include "ble_remote_service.h"
@@ -275,7 +277,15 @@ void system_runtime_update()
             }
 
             wifi_service_set_ble_fallback_enabled(settings_snapshot.ble_enabled);
-            if (settings_snapshot.wifi_enabled) {
+            // 欠压保护：上一次复位若由 BROWNOUT 引起，说明电源撑不住 Wi-Fi 射频峰值电流。
+            // 本次开机不再自动拉起 Wi-Fi（保存状态不变），避免形成"开机→Wi-Fi→复位"的死循环，
+            // 让用户仍能进入系统手动关闭 Wi-Fi 或改善供电。
+            const bool brownout_guard = esp_reset_reason() == ESP_RST_BROWNOUT;
+            if (brownout_guard && settings_snapshot.wifi_enabled) {
+                ESP_LOGW(TAG,
+                    "欠压保护：上次复位原因=BROWNOUT，本次跳过开机Wi-Fi启动（保存状态仍为开）");
+            }
+            if (settings_snapshot.wifi_enabled && !brownout_guard) {
                 if (wifi_prepared_during_boot) {
                     WifiServiceSnapshot current_wifi = {};
                     (void)wifi_service_get_snapshot(&current_wifi);
@@ -301,7 +311,9 @@ void system_runtime_update()
             } else {
                 ble_remote_service_set_mode(settings_snapshot.ble_enabled
                     ? settings_snapshot.bluetooth_mode : DeviceBluetoothMode::Off);
-                ESP_LOGI(TAG, "开机无线策略：Wi-Fi=关 BLE=%s",
+                ESP_LOGI(TAG, "开机无线策略：Wi-Fi=%s BLE=%s",
+                    brownout_guard && settings_snapshot.wifi_enabled ? "开(欠压保护跳过)"
+                                                                     : "关",
                     settings_snapshot.ble_enabled ? "开" : "关");
             }
 
@@ -426,4 +438,14 @@ void system_runtime_update()
         storage_services_available && artwork_ret == ESP_OK ? esp_err_to_name(surface_ret) : "SKIPPED",
         storage_services_available ? esp_err_to_name(lyrics_ret) : "SKIPPED"
     );
+
+    // RTC 定时开机 + 「开机自动启播」：只在本次开机确实由闹钟唤醒时播放一次。
+    // 消费即清零，失败只告警，不影响其余后台服务与正常运行。
+    if (clock_service_consume_alarm_autoplay()) {
+        if (player_control_play_current()) {
+            ESP_LOGI(TAG, "定时开机自动启播：已开始播放当前曲目");
+        } else {
+            ESP_LOGW(TAG, "定时开机自动启播失败：Player 未就绪或无可用曲目；继续正常启动");
+        }
+    }
 }

@@ -33,6 +33,11 @@ static constexpr uint8_t kRemoteStartAttempts = 2U;
 static constexpr TickType_t kConnectTimeout = pdMS_TO_TICKS(15000);
 static constexpr TickType_t kReconnectTimeout = pdMS_TO_TICKS(10000);
 static constexpr uint8_t kMaxConnectAttempts = 5U;
+// R47：扫描收口超时。驱动未回 SCAN_DONE 时由服务更新接口按超时收口，避免射频被长期占用。
+static constexpr TickType_t kScanDoneTimeout = pdMS_TO_TICKS(20000);
+static constexpr uint16_t kScanMaxRecords = 32U;
+static constexpr uint16_t kScanActiveMinMs = 60U;
+static constexpr uint16_t kScanActiveMaxMs = 200U;
 // R46.0.57：FakePod 仅需低带宽遥控/NAS音频，收紧 Wi-Fi burst buffer，保护 FLAC 切歌峰值的 Internal RAM。
 static constexpr int kWifiStaticRxBuffers = 6;
 static constexpr int kWifiDynamicRxBuffers = 16;
@@ -55,6 +60,11 @@ enum class WorkerMode : uint8_t {
     Provision,
     Recover,
     Stop,
+    Scan,
+    ScanFinish,
+    ScanCancel,
+    // 删除已保存网络：先取消扫描/释放射频，再擦除 NVS 凭据并按 BLE 保存值收口。
+    ClearCredentials,
 };
 
 static portMUX_TYPE g_lock = portMUX_INITIALIZER_UNLOCKED;
@@ -74,6 +84,20 @@ static WifiCredentials g_pending = {};
 static bool g_pending_valid = false;
 static WorkerMode g_worker_mode = WorkerMode::ConnectSaved;
 
+// ---------------- R47：配网扫描状态 ----------------
+// g_scan_active：驱动已启动异步扫描、射频仍归 Wi-Fi 所有。
+// g_scan_done / g_scan_timeout：由 EVENT 或超时置位，统一交给 wifi_service_update() 收口。
+// g_scan_cancel_requested：UI 已离开列表页，收口时不再保留结果。
+static bool g_scan_active = false;
+// g_clear_pending：“删除已保存网络”已受理但射频收尾未开始（transition/扫描进行中）时置位，
+// 由 wifi_service_update() 在收口后转交 Worker，避免在射频活跃时擦写 NVS。
+static bool g_clear_pending = false;
+static bool g_scan_done = false;
+static bool g_scan_timeout = false;
+static bool g_scan_cancel_requested = false;
+static TickType_t g_scan_armed_tick = 0;
+static WifiScanSnapshot g_scan_snapshot = {};
+
 static bool g_netif_initialized = false;
 static bool g_event_loop_owned = false;
 static bool g_wifi_initialized = false;
@@ -89,6 +113,128 @@ static void set_state(WifiServiceState state, esp_err_t error = ESP_OK)
     g_state = state;
     g_last_error = error;
     portEXIT_CRITICAL(&g_lock);
+}
+
+// ---------------- R47：扫描结果整理 ----------------
+
+// 同一 SSID 只保留信号最强的一条，按 RSSI 从强到弱排序，忽略空 SSID。
+static void build_scan_snapshot(
+    const wifi_ap_record_t *records,
+    uint16_t record_count,
+    WifiScanSnapshot *out_snapshot)
+{
+    if (out_snapshot == nullptr) return;
+    out_snapshot->count = 0U;
+    if (records == nullptr) return;
+
+    for (uint16_t index = 0U; index < record_count; ++index) {
+        const wifi_ap_record_t &record = records[index];
+        if (record.ssid[0] == '\0') continue;
+
+        char ssid[33] = {};
+        memcpy(ssid, record.ssid, sizeof(ssid) - 1U);
+
+        uint16_t slot = out_snapshot->count;
+        bool merged = false;
+        for (uint16_t existing = 0U; existing < out_snapshot->count; ++existing) {
+            if (strncmp(out_snapshot->entries[existing].ssid, ssid, sizeof(ssid)) != 0) continue;
+            slot = existing;
+            merged = true;
+            break;
+        }
+        if (merged) {
+            if (record.rssi <= out_snapshot->entries[slot].rssi) continue;
+        } else if (out_snapshot->count < kWifiScanMaxEntries) {
+            ++out_snapshot->count;
+        } else {
+            continue;
+        }
+
+        WifiScanEntry &entry = out_snapshot->entries[slot];
+        memset(entry.ssid, 0, sizeof(entry.ssid));
+        memcpy(entry.ssid, ssid, sizeof(ssid) - 1U);
+        entry.rssi = record.rssi;
+        // 驱动能区分的加密方式对 UI 没有意义，这里只保留"是否加密"。
+        entry.secure = record.authmode != WIFI_AUTH_OPEN;
+    }
+
+    // 最多 16 条，插入排序代价可忽略。
+    for (uint16_t index = 1U; index < out_snapshot->count; ++index) {
+        const WifiScanEntry key = out_snapshot->entries[index];
+        uint16_t hole = index;
+        while (hole > 0U && out_snapshot->entries[hole - 1U].rssi < key.rssi) {
+            out_snapshot->entries[hole] = out_snapshot->entries[hole - 1U];
+            --hole;
+        }
+        out_snapshot->entries[hole] = key;
+    }
+}
+
+// 从驱动取回结果。调用前必须已收到 SCAN_DONE（或已判定超时）。
+// 记录数组按 Internal-RAM 临时申请，条数上限 kScanMaxRecords，用完立即释放。
+static esp_err_t collect_scan_results(WifiScanSnapshot *out_snapshot)
+{
+    if (out_snapshot == nullptr) return ESP_ERR_INVALID_ARG;
+    *out_snapshot = {};
+    out_snapshot->done = true;
+
+    uint16_t ap_count = 0U;
+    esp_err_t ret = esp_wifi_scan_get_ap_num(&ap_count);
+    if (ret != ESP_OK) {
+        out_snapshot->done = false;
+        out_snapshot->last_error = ret;
+        return ret;
+    }
+    if (ap_count == 0U) return ESP_OK;
+    if (ap_count > kScanMaxRecords) ap_count = kScanMaxRecords;
+
+    auto *records = static_cast<wifi_ap_record_t *>(heap_caps_malloc(
+        sizeof(wifi_ap_record_t) * ap_count, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+    if (records == nullptr) {
+        out_snapshot->done = false;
+        out_snapshot->last_error = ESP_ERR_NO_MEM;
+        return ESP_ERR_NO_MEM;
+    }
+
+    uint16_t got = ap_count;
+    ret = esp_wifi_scan_get_ap_records(&got, records);
+    if (ret == ESP_OK) {
+        build_scan_snapshot(records, got, out_snapshot);
+        // esp_wifi_scan_get_ap_records 会释放驱动内部列表，这里只归还临时数组。
+        ESP_LOGI(TAG, "Wi-Fi扫描结果：raw=%u kept=%u",
+            static_cast<unsigned>(got), static_cast<unsigned>(out_snapshot->count));
+    } else {
+        out_snapshot->done = false;
+        out_snapshot->last_error = ret;
+    }
+    heap_caps_free(records);
+    return ret;
+}
+
+static void publish_scan_snapshot(const WifiScanSnapshot &snapshot)
+{
+    portENTER_CRITICAL(&g_lock);
+    g_scan_snapshot = snapshot;
+    portEXIT_CRITICAL(&g_lock);
+}
+
+static void clear_scan_flags()
+{
+    portENTER_CRITICAL(&g_lock);
+    g_scan_active = false;
+    g_scan_done = false;
+    g_scan_timeout = false;
+    g_scan_cancel_requested = false;
+    g_scan_snapshot.scanning = false;
+    portEXIT_CRITICAL(&g_lock);
+}
+
+static bool scan_cancel_requested()
+{
+    portENTER_CRITICAL(&g_lock);
+    const bool requested = g_scan_cancel_requested;
+    portEXIT_CRITICAL(&g_lock);
+    return requested;
 }
 
 
@@ -138,6 +284,30 @@ static esp_err_t save_credentials(const WifiCredentials &credentials)
     if (ret == ESP_OK) ret = nvs_set_str(handle, "pass", credentials.password);
     if (ret == ESP_OK) ret = nvs_commit(handle);
     nvs_close(handle);
+    return ret;
+}
+
+// 擦除 NVS 中保存的 SSID/密码，并同步清空 RAM 副本与“已配置”标志。
+// 调用前必须保证射频已释放（或从未启动），绝不在 Wi-Fi/扫描活跃时擦写。
+// wifi_cfg 命名空间只保存 schema/ssid/pass，整组擦除即为“删除已保存网络”。
+static esp_err_t erase_stored_credentials()
+{
+    nvs_handle_t handle = 0;
+    esp_err_t ret = nvs_open(kNvsNamespace, NVS_READWRITE, &handle);
+    if (ret == ESP_OK) {
+        ret = nvs_erase_all(handle);
+        if (ret == ESP_OK) ret = nvs_commit(handle);
+        nvs_close(handle);
+    }
+
+    portENTER_CRITICAL(&g_lock);
+    g_saved = WifiCredentials{};
+    g_pending = WifiCredentials{};
+    g_pending_valid = false;
+    g_configured = false;
+    g_connected = false;
+    g_recovery_requested = false;
+    portEXIT_CRITICAL(&g_lock);
     return ret;
 }
 
@@ -195,6 +365,23 @@ static void restore_ble_fallback()
 
 static void wifi_event_handler(void *, esp_event_base_t base, int32_t event_id, void *event_data)
 {
+    if (base == WIFI_EVENT && event_id == WIFI_EVENT_SCAN_DONE) {
+        // 只认"已武装"的扫描，避免上一次扫描的残留事件把新一轮提前收口。
+        // 真正的结果抓取与射频释放由 wifi_service_update() 转交 Worker 完成，
+        // 避免在事件循环任务里做 cleanup/BLE 恢复这类长耗时动作。
+        bool armed = false;
+        portENTER_CRITICAL(&g_lock);
+        armed = g_scan_active;
+        if (armed) g_scan_done = true;
+        portEXIT_CRITICAL(&g_lock);
+        if (!armed) return;
+        const auto *done = static_cast<const wifi_event_sta_scan_done_t *>(event_data);
+        ESP_LOGI(TAG, "Wi-Fi扫描SCAN_DONE：status=%u number=%u，等待服务收口",
+            static_cast<unsigned>(done != nullptr ? done->status : 0U),
+            static_cast<unsigned>(done != nullptr ? done->number : 0U));
+        return;
+    }
+
     if (base == WIFI_EVENT && event_id == WIFI_EVENT_STA_DISCONNECTED) {
         bool retry = false;
         bool fail = false;
@@ -268,12 +455,24 @@ static void cleanup_wifi()
     set_state(WifiServiceState::CleaningUp);
     wifi_remote_service_stop();
     portENTER_CRITICAL(&g_lock);
+    // 释放射频前先记住是否还有未完成的扫描，用于显式 stop。
+    const bool was_scanning = g_scan_active;
     g_shutting_down = true;
     g_connecting = false;
     g_connected = false;
     g_recovery_requested = false;
+    // 射频一旦释放，扫描状态必须同步失效，避免 UI 以为还在扫。
+    g_scan_active = false;
+    g_scan_done = false;
+    g_scan_timeout = false;
+    g_scan_cancel_requested = false;
+    g_scan_snapshot.scanning = false;
     portEXIT_CRITICAL(&g_lock);
 
+    if (g_wifi_started && was_scanning) {
+        // 扫描未完成就被要求释放射频：先显式停止扫描，再关闭驱动。
+        (void)esp_wifi_scan_stop();
+    }
     if (g_wifi_started) {
         (void)esp_wifi_stop();
         g_wifi_started = false;
@@ -310,7 +509,9 @@ static void cleanup_wifi()
     portEXIT_CRITICAL(&g_lock);
 }
 
-static esp_err_t init_wifi_stack()
+// connect_with_saved=false 用于配网扫描：STA 不写入已保存凭据，启动后不会自动连接，
+// 只用来发起一次 esp_wifi_scan_start()。
+static esp_err_t init_wifi_stack(bool connect_with_saved = true)
 {
     esp_err_t ret = ESP_OK;
     if (!g_netif_initialized) {
@@ -366,10 +567,12 @@ static esp_err_t init_wifi_stack()
     if (ret != ESP_OK) return ret;
 
     wifi_config_t station = {};
-    const size_t ssid_len = strlen(g_saved.ssid);
-    const size_t password_len = strlen(g_saved.password);
-    memcpy(station.sta.ssid, g_saved.ssid, ssid_len);
-    if (password_len > 0U) memcpy(station.sta.password, g_saved.password, password_len);
+    if (connect_with_saved) {
+        const size_t ssid_len = strlen(g_saved.ssid);
+        const size_t password_len = strlen(g_saved.password);
+        memcpy(station.sta.ssid, g_saved.ssid, ssid_len);
+        if (password_len > 0U) memcpy(station.sta.password, g_saved.password, password_len);
+    }
     station.sta.threshold.authmode = WIFI_AUTH_OPEN;
     station.sta.pmf_cfg.capable = true;
     station.sta.pmf_cfg.required = false;
@@ -380,13 +583,23 @@ static esp_err_t init_wifi_stack()
     if (ret != ESP_OK) return ret;
     g_wifi_started = true;
 
-    // A/B诊断：关闭STA Modem Sleep，排除部分AP与省电唤醒时序不兼容。
-    // 不改变自动重连/网络READY规则；如功耗增加或无改善，可单独回退此补丁。
-    ret = esp_wifi_set_ps(WIFI_PS_NONE);
+    // 该板 Wi-Fi 射频峰值电流会拉低 3V3，触发 BROWNOUT 复位（复位原因=9），
+    // 表现为开机约 8 秒后不断重启。必须开启 Modem Sleep 并限制最大发射功率，
+    // 把峰值电流压到电源能承受的范围内。
+    ret = esp_wifi_set_ps(WIFI_PS_MIN_MODEM);
     if (ret != ESP_OK) {
-        ESP_LOGW(TAG, "Wi-Fi省电诊断配置失败：%s，继续沿用驱动默认模式", esp_err_to_name(ret));
+        ESP_LOGW(TAG, "Wi-Fi省电模式配置失败：%s", esp_err_to_name(ret));
     } else {
-        ESP_LOGI(TAG, "Wi-Fi省电诊断：STA Modem Sleep=OFF");
+        ESP_LOGI(TAG, "Wi-Fi功耗抑制：Modem Sleep=ON");
+    }
+    int8_t max_tx_power = 0;
+    if (esp_wifi_get_max_tx_power(&max_tx_power) == ESP_OK) {
+        // 单位 0.25dBm；52=13dBm。默认 20dBm 的发射峰值是复位主因。
+        if (max_tx_power > 52) {
+            const esp_err_t tx_ret = esp_wifi_set_max_tx_power(52);
+            ESP_LOGI(TAG, "Wi-Fi功耗抑制：最大发射功率 %d→52（0.25dBm单位）ret=%s",
+                static_cast<int>(max_tx_power), esp_err_to_name(tx_ret));
+        }
     }
     return ESP_OK;
 }
@@ -462,6 +675,21 @@ static esp_err_t start_remote_with_retry()
     return ret;
 }
 
+// 扫描启动阶段的失败收口：释放已拿到的资源、把错误写进快照、再恢复 BLE。
+static void finish_scan_failed(esp_err_t error)
+{
+    if (g_wifi_initialized || g_wifi_started || g_sta_netif != nullptr ||
+        g_wifi_events != nullptr || wifi_remote_service_is_running()) {
+        cleanup_wifi();
+    }
+    WifiScanSnapshot snapshot = {};
+    snapshot.done = false;
+    snapshot.last_error = error;
+    publish_scan_snapshot(snapshot);
+    restore_ble_fallback();
+    worker_finish_idle(error);
+}
+
 static void wifi_worker(void *)
 {
     WorkerMode mode = WorkerMode::ConnectSaved;
@@ -493,6 +721,159 @@ static void wifi_worker(void *)
         }
         restore_ble_fallback();
         worker_finish_idle();
+        vTaskDeleteWithCaps(xTaskGetCurrentTaskHandle());
+        return;
+    }
+
+    // ---------------- 删除已保存的 Wi-Fi ----------------
+    if (mode == WorkerMode::ClearCredentials) {
+        ESP_LOGI(TAG, "Wi-Fi删除已保存网络：先取消扫描/释放Remote与STA，再擦除NVS凭据");
+        // cleanup_wifi() 内部会先 esp_wifi_scan_stop() 再关闭驱动，
+        // 因此扫描/连接/已连接三种射频活跃状态都能安全收尾。
+        if (g_wifi_initialized || g_wifi_started || g_sta_netif != nullptr ||
+            g_wifi_events != nullptr || wifi_remote_service_is_running()) {
+            cleanup_wifi();
+        }
+        const esp_err_t erase_ret = erase_stored_credentials();
+        if (erase_ret != ESP_OK) {
+            ESP_LOGE(TAG, "擦除已保存Wi-Fi凭据失败：%s", esp_err_to_name(erase_ret));
+        } else {
+            // 日志只描述结果，绝不打印 SSID/密码内容。
+            ESP_LOGI(TAG, "已保存Wi-Fi凭据已从NVS擦除，RAM副本已清空");
+        }
+        // 射频已归还，曲库浏览来源与关闭 Wi-Fi 时保持一致。
+        const esp_err_t source_ret = device_settings_set_music_library_source(
+            DeviceMusicLibrarySource::Local);
+        if (source_ret != ESP_OK) {
+            ESP_LOGW(TAG, "删除Wi-Fi后切回本地曲库来源失败：%s", esp_err_to_name(source_ret));
+        }
+        // 无线开关（Wi-Fi=关、BLE 沿用保存值）已由调用方立即落盘，这里只负责恢复 BLE。
+        restore_ble_fallback();
+        worker_finish_idle(erase_ret);
+        vTaskDeleteWithCaps(xTaskGetCurrentTaskHandle());
+        return;
+    }
+
+    // ---------------- R47：配网扫描启动 ----------------
+    if (mode == WorkerMode::Scan) {
+        ESP_LOGI(TAG, "Wi-Fi扫描：先完整停止BLE，再启动STA扫描");
+        set_state(WifiServiceState::WaitingBleOff);
+        ble_remote_service_set_enabled(false);
+        ble_remote_service_update();
+        if (!wait_ble_disabled(kBleStopTimeout)) {
+            ESP_LOGE(TAG, "BLE在6秒内未完整停止，取消Wi-Fi扫描");
+            finish_scan_failed(ESP_ERR_TIMEOUT);
+            vTaskDeleteWithCaps(xTaskGetCurrentTaskHandle());
+            return;
+        }
+        if (scan_cancel_requested()) {
+            // 还没碰到射频就已被取消：直接按 BLE 保存开关回退，不做 Wi-Fi 初始化。
+            ESP_LOGI(TAG, "Wi-Fi扫描已取消：BLE离线阶段中止");
+            clear_scan_flags();
+            restore_ble_fallback();
+            worker_finish_idle();
+            vTaskDeleteWithCaps(xTaskGetCurrentTaskHandle());
+            return;
+        }
+
+        set_state(WifiServiceState::Scanning);
+        // 扫描不写入已保存凭据，STA 启动后不会自动连接。
+        ret = init_wifi_stack(false);
+        if (ret != ESP_OK) {
+            ESP_LOGE(TAG, "Wi-Fi扫描初始化失败：%s", esp_err_to_name(ret));
+            finish_scan_failed(ret);
+            vTaskDeleteWithCaps(xTaskGetCurrentTaskHandle());
+            return;
+        }
+
+        wifi_scan_config_t scan_config = {};
+        scan_config.ssid = nullptr;
+        scan_config.bssid = nullptr;
+        scan_config.channel = 0U;
+        scan_config.show_hidden = false;
+        scan_config.scan_type = WIFI_SCAN_TYPE_ACTIVE;
+        scan_config.scan_time.active.min = kScanActiveMinMs;
+        scan_config.scan_time.active.max = kScanActiveMaxMs;
+        // 先置位"已武装"，再启动驱动扫描：SCAN_DONE 只认这个标志，
+        // 从而不会把上一次扫描残留的事件当成新一轮结果。
+        portENTER_CRITICAL(&g_lock);
+        g_scan_active = true;
+        g_scan_done = false;
+        g_scan_timeout = false;
+        g_scan_armed_tick = xTaskGetTickCount();
+        g_scan_snapshot.scanning = true;
+        portEXIT_CRITICAL(&g_lock);
+
+        ret = esp_wifi_scan_start(&scan_config, false);
+        if (ret != ESP_OK) {
+            ESP_LOGE(TAG, "Wi-Fi扫描启动失败：%s", esp_err_to_name(ret));
+            finish_scan_failed(ret);
+            vTaskDeleteWithCaps(xTaskGetCurrentTaskHandle());
+            return;
+        }
+
+        // 扫描已异步启动：射频仍归 Wi-Fi 所有，但本次 transition 结束，
+        // 让 wifi_service_update()/wifi_service_stop() 可以随时接管收口。
+        portENTER_CRITICAL(&g_lock);
+        g_transition_running = false;
+        portEXIT_CRITICAL(&g_lock);
+        ESP_LOGI(TAG, "Wi-Fi扫描已启动：等待驱动SCAN_DONE");
+        vTaskDeleteWithCaps(xTaskGetCurrentTaskHandle());
+        return;
+    }
+
+    // ---------------- R47：扫描收口（结果 / 取消） ----------------
+    if (mode == WorkerMode::ScanFinish || mode == WorkerMode::ScanCancel) {
+        const bool cancel = mode == WorkerMode::ScanCancel;
+        bool timed_out = false;
+        portENTER_CRITICAL(&g_lock);
+        timed_out = g_scan_timeout;
+        portEXIT_CRITICAL(&g_lock);
+
+        WifiScanSnapshot snapshot = {};
+        esp_err_t result = ESP_OK;
+        if (!cancel) {
+            if (timed_out) {
+                snapshot.last_error = ESP_ERR_TIMEOUT;
+                result = ESP_ERR_TIMEOUT;
+            } else {
+                result = collect_scan_results(&snapshot);
+            }
+        }
+
+        // 无论成功/失败/取消，都立刻释放 Wi-Fi 射频，
+        // 绝不把设备留在"Wi-Fi 开着但无凭据"的状态。
+        cleanup_wifi();
+
+        if (cancel) {
+            bool configured = false;
+            portENTER_CRITICAL(&g_lock);
+            configured = g_configured;
+            portEXIT_CRITICAL(&g_lock);
+            ESP_LOGI(TAG, "Wi-Fi扫描已取消：射频已释放");
+            bool reconnecting = false;
+            if (configured) {
+                // 已有保存凭据：回到已保存网络的连接流程，而不是停在无网状态。
+                // 先收口本次 transition（transition_running=false），新 Worker 才能启动。
+                worker_finish_idle();
+                reconnecting = wifi_service_connect_saved() == ESP_OK;
+                if (!reconnecting) {
+                    ESP_LOGW(TAG, "Wi-Fi扫描取消后恢复已保存网络失败，按BLE保存状态回退");
+                }
+            }
+            if (!reconnecting) {
+                restore_ble_fallback();
+                worker_finish_idle();
+            }
+            vTaskDeleteWithCaps(xTaskGetCurrentTaskHandle());
+            return;
+        }
+
+        publish_scan_snapshot(snapshot);
+        restore_ble_fallback();
+        worker_finish_idle(result);
+        ESP_LOGI(TAG, "Wi-Fi扫描完成：发现%u个网络 last_error=%s，射频已释放",
+            static_cast<unsigned>(snapshot.count), esp_err_to_name(result));
         vTaskDeleteWithCaps(xTaskGetCurrentTaskHandle());
         return;
     }
@@ -623,10 +1004,20 @@ static esp_err_t start_worker(WorkerMode mode)
         portEXIT_CRITICAL(&g_lock);
         return ESP_ERR_INVALID_STATE;
     }
-    if (mode != WorkerMode::Recover && mode != WorkerMode::Stop &&
-        !g_configured && mode != WorkerMode::Provision) {
+    // 只有连接已保存网络需要凭据；扫描/取消/关闭都不需要。
+    const bool needs_credentials =
+        mode == WorkerMode::ConnectSaved || mode == WorkerMode::ConnectSavedBoot;
+    if (needs_credentials && !g_configured) {
         portEXIT_CRITICAL(&g_lock);
         return ESP_ERR_NOT_FOUND;
+    }
+    // 扫描期间 Wi-Fi 驱动与 netif 已经初始化，此时不允许再叠加连接流程。
+    // 删除已保存网络需要接管扫描收口（先取消扫描再擦除 NVS），因此与关闭流程同等放行。
+    if (g_scan_active && mode != WorkerMode::ScanFinish &&
+        mode != WorkerMode::ScanCancel && mode != WorkerMode::Stop &&
+        mode != WorkerMode::ClearCredentials) {
+        portEXIT_CRITICAL(&g_lock);
+        return ESP_ERR_INVALID_STATE;
     }
     g_transition_running = true;
     g_worker_mode = mode;
@@ -652,6 +1043,25 @@ static esp_err_t start_worker(WorkerMode mode)
     return ESP_ERR_NO_MEM;
 }
 
+// “删除已保存网络”受理入口：射频空闲时立即转交 Worker；
+// transition/扫描进行中时保留 pending，由 wifi_service_update() 在收口后接手。
+static esp_err_t maybe_start_clear_worker()
+{
+    bool pending = false;
+    portENTER_CRITICAL(&g_lock);
+    pending = g_ready && g_clear_pending && !g_transition_running;
+    portEXIT_CRITICAL(&g_lock);
+    if (!pending) return ESP_OK;
+
+    const esp_err_t ret = start_worker(WorkerMode::ClearCredentials);
+    if (ret == ESP_OK) {
+        portENTER_CRITICAL(&g_lock);
+        g_clear_pending = false;
+        portEXIT_CRITICAL(&g_lock);
+    }
+    return ret;
+}
+
 } // namespace
 
 esp_err_t wifi_service_init()
@@ -666,6 +1076,7 @@ esp_err_t wifi_service_init()
     g_transition_running = false;
     g_connected = false;
     g_recovery_requested = false;
+    g_clear_pending = false;
     g_last_error = ESP_OK;
     g_state = WifiServiceState::Unconfigured;
     portEXIT_CRITICAL(&g_lock);
@@ -692,12 +1103,43 @@ esp_err_t wifi_service_init()
 void wifi_service_update()
 {
     bool request_recovery = false;
+    bool request_scan_finish = false;
+    bool request_scan_cancel = false;
+    const TickType_t now_tick = xTaskGetTickCount();
+
     portENTER_CRITICAL(&g_lock);
+    // 删除已保存网络优先于扫描/重连收口：Worker 会先取消扫描、释放射频，再擦除 NVS 凭据。
+    // 这里在取用 recovery 请求之前就返回，保证重连请求仍在 g_recovery_requested 中等待。
+    if (g_ready && g_clear_pending && !g_transition_running) {
+        portEXIT_CRITICAL(&g_lock);
+        (void)maybe_start_clear_worker();
+        return;
+    }
     if (g_ready && g_recovery_requested && !g_transition_running) {
         g_recovery_requested = false;
         request_recovery = true;
     }
+    // 扫描状态机：SCAN_DONE / 超时 / 取消都只在这里转交给 Worker 收口，
+    // 保证释放射频与恢复 BLE 的动作永远不在 UI 或事件循环任务上执行。
+    if (g_ready && g_scan_active && !g_transition_running) {
+        if (g_scan_cancel_requested) {
+            request_scan_cancel = true;
+        } else if (g_scan_done) {
+            request_scan_finish = true;
+        } else if ((now_tick - g_scan_armed_tick) > kScanDoneTimeout) {
+            g_scan_timeout = true;
+            request_scan_finish = true;
+        }
+    }
     portEXIT_CRITICAL(&g_lock);
+
+    if (request_scan_cancel) {
+        // 失败时保持标志位，下一个服务周期继续尝试。
+        (void)start_worker(WorkerMode::ScanCancel);
+    } else if (request_scan_finish) {
+        (void)start_worker(WorkerMode::ScanFinish);
+    }
+
     if (request_recovery) {
         const esp_err_t ret = start_worker(WorkerMode::Recover);
         if (ret != ESP_OK) {
@@ -734,8 +1176,9 @@ esp_err_t wifi_service_stop()
         portEXIT_CRITICAL(&g_lock);
         return ESP_ERR_INVALID_STATE;
     }
-    active = g_connected || g_recovery_requested || g_wifi_initialized || g_wifi_started ||
-        g_sta_netif != nullptr || g_wifi_events != nullptr || wifi_remote_service_is_running();
+    active = g_connected || g_recovery_requested || g_scan_active || g_wifi_initialized ||
+        g_wifi_started || g_sta_netif != nullptr || g_wifi_events != nullptr ||
+        wifi_remote_service_is_running();
     if (!active) {
         g_recovery_requested = false;
         g_last_error = ESP_OK;
@@ -760,7 +1203,8 @@ esp_err_t wifi_service_submit_credentials(const char *ssid, const char *password
     const size_t ssid_len = strlen(ssid);
     const size_t password_len = strlen(password);
     portENTER_CRITICAL(&g_lock);
-    if (!g_ready || g_transition_running || g_connected) {
+    // g_clear_pending 期间拒绝新凭据，避免“删除收尾”随后把刚提交的配置一起擦掉。
+    if (!g_ready || g_transition_running || g_connected || g_clear_pending) {
         portEXIT_CRITICAL(&g_lock);
         return ESP_ERR_INVALID_STATE;
     }
@@ -789,11 +1233,57 @@ bool wifi_service_has_credentials()
     return configured;
 }
 
+esp_err_t wifi_service_clear_credentials()
+{
+    portENTER_CRITICAL(&g_lock);
+    if (!g_ready) {
+        portEXIT_CRITICAL(&g_lock);
+        return ESP_ERR_INVALID_STATE;
+    }
+    // 已受理过一次删除：重复点击直接返回受理成功，避免误报“没有已保存的 Wi-Fi”。
+    if (g_clear_pending) {
+        portEXIT_CRITICAL(&g_lock);
+        return ESP_OK;
+    }
+    if (!g_configured) {
+        portEXIT_CRITICAL(&g_lock);
+        return ESP_ERR_NOT_FOUND;
+    }
+    // 立即从 RAM 摘除凭据：UI 重建页面时马上显示“无已保存网络”，
+    // NVS 擦除与射频收尾统一交给 Worker，绝不在射频活跃时擦写。
+    g_saved = WifiCredentials{};
+    g_pending = WifiCredentials{};
+    g_pending_valid = false;
+    g_configured = false;
+    g_clear_pending = true;
+    portEXIT_CRITICAL(&g_lock);
+
+    // 无线开关落盘：Wi-Fi 置为关闭，BLE 沿用当前保存值，避免下次开机去连已删除的网络。
+    DeviceSettingsSnapshot settings = {};
+    const bool ble_saved = device_settings_get_snapshot(&settings) ? settings.ble_enabled : true;
+    const esp_err_t persist_ret = device_settings_set_wireless_enabled(ble_saved, false);
+    if (persist_ret != ESP_OK) {
+        ESP_LOGW(TAG, "删除Wi-Fi时保存无线开关失败：%s", esp_err_to_name(persist_ret));
+    }
+    // 收尾阶段按该值决定是否恢复 BLE（与开关关闭流程一致）。
+    wifi_service_set_ble_fallback_enabled(ble_saved);
+    ESP_LOGI(TAG, "Wi-Fi删除已保存网络：无线开关=Wi-Fi关/BLE%s", ble_saved ? "开" : "关");
+
+    // 射频空闲时立即受理；连接/扫描/收尾进行中时保留 pending，由 wifi_service_update() 接手。
+    const esp_err_t start_ret = maybe_start_clear_worker();
+    if (start_ret != ESP_OK) {
+        // 同一刻有其它 transition 正在启动时会走到这里；pending 已置位，服务周期会继续重试。
+        ESP_LOGW(TAG, "Wi-Fi删除凭据请求延后处理：%s", esp_err_to_name(start_ret));
+    }
+    return ESP_OK;
+}
+
 bool wifi_service_owns_radio()
 {
     portENTER_CRITICAL(&g_lock);
-    const bool owns = g_transition_running || g_connected || g_recovery_requested ||
+    const bool owns = g_transition_running || g_connected || g_recovery_requested || g_scan_active ||
         g_state == WifiServiceState::WifiInit || g_state == WifiServiceState::Connecting ||
+        g_state == WifiServiceState::Scanning ||
         g_state == WifiServiceState::CleaningUp || g_state == WifiServiceState::RestoringBle;
     portEXIT_CRITICAL(&g_lock);
     return owns;
@@ -830,6 +1320,66 @@ const char *wifi_service_state_name(WifiServiceState state)
         case WifiServiceState::CleaningUp: return "清理中";
         case WifiServiceState::RestoringBle: return "恢复蓝牙";
         case WifiServiceState::Failed: return "连接失败";
+        case WifiServiceState::Scanning: return "扫描中";
         default: return "未知";
     }
+}
+
+// ---------------- R47：配网扫描对外接口 ----------------
+
+esp_err_t wifi_service_scan_start()
+{
+    bool ready = false;
+    bool busy = false;
+    portENTER_CRITICAL(&g_lock);
+    ready = g_ready;
+    busy = g_transition_running || g_scan_active || g_connected || g_recovery_requested;
+    if (ready && !busy) {
+        // 每次扫描都从空白快照开始，UI 才能区分"新一轮扫描"和上一次结果。
+        g_scan_snapshot = {};
+        g_scan_snapshot.scanning = true;
+        g_scan_done = false;
+        g_scan_timeout = false;
+        g_scan_cancel_requested = false;
+    }
+    portEXIT_CRITICAL(&g_lock);
+    if (!ready) return ESP_ERR_INVALID_STATE;
+    if (busy) return ESP_ERR_INVALID_STATE;
+
+    const esp_err_t ret = start_worker(WorkerMode::Scan);
+    if (ret != ESP_OK) {
+        portENTER_CRITICAL(&g_lock);
+        g_scan_snapshot = {};
+        g_scan_snapshot.done = true;
+        g_scan_snapshot.last_error = ret;
+        portEXIT_CRITICAL(&g_lock);
+        ESP_LOGW(TAG, "Wi-Fi扫描未能启动：%s", esp_err_to_name(ret));
+        return ret;
+    }
+    ESP_LOGI(TAG, "Wi-Fi扫描已受理：先停BLE再启动STA扫描");
+    return ESP_OK;
+}
+
+bool wifi_service_get_scan_snapshot(WifiScanSnapshot *out_snapshot)
+{
+    if (out_snapshot == nullptr) return false;
+    portENTER_CRITICAL(&g_lock);
+    *out_snapshot = g_scan_snapshot;
+    const bool ready = g_ready;
+    portEXIT_CRITICAL(&g_lock);
+    return ready;
+}
+
+esp_err_t wifi_service_scan_cancel()
+{
+    bool ready = false;
+    portENTER_CRITICAL(&g_lock);
+    ready = g_ready;
+    if (g_scan_active || g_scan_snapshot.scanning) {
+        // 只置位，不直接动射频：真正的释放与 BLE 恢复由 wifi_service_update() 转交 Worker。
+        g_scan_cancel_requested = true;
+    }
+    portEXIT_CRITICAL(&g_lock);
+    if (!ready) return ESP_ERR_INVALID_STATE;
+    return ESP_OK;
 }

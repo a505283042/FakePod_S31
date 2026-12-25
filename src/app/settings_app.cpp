@@ -49,6 +49,7 @@
 #include "ui/screens/cassette_view.h"
 #include "ui/screens/library_view.h"
 #include "ui_common.h"
+#include "widgets/tap_text_keypad.h"
 
 static const char *TAG = "设置APP";
 
@@ -97,7 +98,13 @@ enum class SettingsPage : uint8_t {
     ElectronicFlow,
     System,
     About,
+    // R47：Wi-Fi 配网页（列表 -> 密码）。
+    WifiList,
+    WifiPassword,
+    Count,
 };
+
+static constexpr size_t kSettingsPageCount = static_cast<size_t>(SettingsPage::Count);
 
 enum class SettingsCategory : uint8_t {
     Connection = 0,
@@ -176,10 +183,15 @@ static bool g_controls_auto_hide_dirty = false;
 static uint8_t g_nsf_gain_saved_db = 3U;
 static uint8_t g_nsf_gain_pending_db = 3U;
 static bool g_nsf_gain_dirty = false;
-static int32_t g_detail_saved_scroll_y[9] = {};
+static int32_t g_detail_saved_scroll_y[kSettingsPageCount] = {};
 static uint32_t g_bt_list_displayed_revision = UINT32_MAX;
 static uint32_t g_bt_list_displayed_state = UINT32_MAX;
 static bool g_bt_scan_on_entry_pending = false;
+// R47：Wi-Fi 配网页。扫描结果只从 wifi_service 快照读取，页面不碰射频。
+static uint32_t g_wifi_list_displayed_state = UINT32_MAX;
+static char g_wifi_selected_ssid[33] = {};
+static lv_obj_t *g_wifi_password_textarea = nullptr;
+static TapTextKeypad g_wifi_password_keypad = {};
 static int32_t g_detail_scroll_y = 0;
 static int32_t g_detail_scroll_max_y = 0;
 static int32_t g_detail_drag_start_scroll_y = 0;
@@ -239,6 +251,8 @@ static const char *page_title(SettingsPage page)
         case SettingsPage::ElectronicFlow: return "电子音流";
         case SettingsPage::System: return "系统";
         case SettingsPage::About: return "关于";
+        case SettingsPage::WifiList: return "Wi-Fi";
+        case SettingsPage::WifiPassword: return "Wi-Fi 密码";
         default: return "设置";
     }
 }
@@ -264,6 +278,11 @@ static SettingsPage parent_page(SettingsPage page)
             return SettingsPage::Connection;
         case SettingsPage::BluetoothDevices:
             return SettingsPage::Bluetooth;
+        // Wi-Fi 配网：列表返回连接页，密码页返回列表页。
+        case SettingsPage::WifiList:
+            return SettingsPage::Connection;
+        case SettingsPage::WifiPassword:
+            return SettingsPage::WifiList;
         case SettingsPage::Connection:
         case SettingsPage::Applications:
         case SettingsPage::System:
@@ -287,12 +306,15 @@ static void clear_detail_value_refs()
     g_detail_scrollbar_track = nullptr;
     g_detail_scrollbar_thumb = nullptr;
     g_detail_scrollbar_thumb_h = 0;
+    // Wi-Fi 密码页控件已被 lv_obj_clean 删除，必须一并清空，避免留下悬空指针。
+    g_wifi_password_textarea = nullptr;
+    g_wifi_password_keypad = {};
 }
 
 static size_t settings_page_index(SettingsPage page)
 {
     const size_t index = static_cast<size_t>(page);
-    return index < 9U ? index : 0U;
+    return index < kSettingsPageCount ? index : 0U;
 }
 
 static lv_obj_t *detail_parent()
@@ -370,6 +392,7 @@ static void detail_apply_scroll_y(int32_t y)
 static uint16_t detail_row_count_for_page(SettingsPage page)
 {
     switch (page) {
+        // 连接页只保留一行 Wi-Fi 入口：USB/TF卡/蓝牙/Wi-Fi/NAS曲库更新/NAS服务器配对。
         case SettingsPage::Connection: return 6U;
         case SettingsPage::Bluetooth: return 5U;
         case SettingsPage::BluetoothDevices: {
@@ -382,6 +405,14 @@ static uint16_t detail_row_count_for_page(SettingsPage page)
         case SettingsPage::ElectronicFlow: return 1U;
         case SettingsPage::System: return 10U;
         case SettingsPage::About: return 6U;
+        case SettingsPage::WifiList: {
+            // 0 号开关行、1 号扫描状态行，其后每条 SSID 一行（空结果也留一行占位），
+            // 最后再加一行“删除已保存网络”。
+            WifiScanSnapshot scan = {};
+            (void)wifi_service_get_scan_snapshot(&scan);
+            return static_cast<uint16_t>(3U + (scan.count > 0U ? scan.count : 1U));
+        }
+        case SettingsPage::WifiPassword: return 0U;
         case SettingsPage::Main:
         default:
             return 0U;
@@ -684,24 +715,28 @@ static lv_obj_t *create_row(
     }
 
     const bool wide_codec_value = title != nullptr && strcmp(title, "音频编码") == 0;
+    // NAS 曲库更新的标题多留一个字宽，保证「NAS曲库更新」一行显示完整；
+    // 右侧数值同步收窄，两者仍然互不重叠。
+    const bool nas_status_row = icon_id == SettingsDetailIcon::NasSync;
     lv_obj_t *title_label = make_label(row, title, kHeaderRgb);
     if (title_label != nullptr) {
         // Only Bluetooth Audio Codec uses a wider right-hand value. Keep other
         // settings rows unchanged (especially NAS and battery status).
         lv_obj_set_width(title_label,
             wide_codec_value ? 128 :
-            (icon_id == SettingsDetailIcon::NasSync || icon_id == SettingsDetailIcon::Battery)
-                ? 128 : (icon_dsc != nullptr ? 190 : 220));
+            nas_status_row ? 148 :
+            (icon_id == SettingsDetailIcon::Battery) ? 128
+                : (icon_dsc != nullptr ? 190 : 220));
         lv_label_set_long_mode(title_label, LV_LABEL_LONG_DOT);
         lv_obj_align(title_label, LV_ALIGN_LEFT_MID, icon_dsc != nullptr ? 52 : 16, 0);
     }
 
     lv_obj_t *value_label = make_label(row, value, kValueRgb, LV_TEXT_ALIGN_RIGHT);
     if (value_label != nullptr) {
-        const bool nas_status = icon_id == SettingsDetailIcon::NasSync;
+        const bool nas_status = nas_status_row;
         const bool battery_status = icon_id == SettingsDetailIcon::Battery;
         lv_obj_set_width(value_label,
-            wide_codec_value ? 205 : ((nas_status || battery_status) ? 228 : 145));
+            wide_codec_value ? 205 : (nas_status ? 208 : (battery_status ? 228 : 145)));
         // NAS 栏必须同一行显示“4227首·已更新”，不能自动换行。
         lv_label_set_long_mode(value_label, nas_status ? LV_LABEL_LONG_CLIP : LV_LABEL_LONG_DOT);
         if (nas_status) lv_obj_set_style_text_letter_space(value_label, -1, 0);
@@ -2217,9 +2252,87 @@ static void bluetooth_remote_only_click_cb(lv_event_t *event)
         ui_common_show_notice("切换仅手机遥控", "正在关闭音频收发，保留 BLE APP 遥控");
 }
 
+// Wi-Fi 状态短文案：开启时给出连接状态或服务状态名；关闭时区分“已保存过网络”与“从未配置”。
+// 连接页入口行与 Wi-Fi 菜单页开关行都基于它拼装右侧取值。
+static void format_wifi_state_text(const DeviceSettingsSnapshot &settings, char *out, size_t cap)
+{
+    if (out == nullptr || cap == 0U) return;
+    out[0] = '\0';
+    if (!settings.wifi_enabled) {
+        snprintf(out, cap, "%s", wifi_service_has_credentials() ? "已保存" : "未配置");
+        return;
+    }
+    WifiServiceSnapshot wifi = {};
+    if (!wifi_service_get_snapshot(&wifi)) {
+        snprintf(out, cap, "已开启");
+        return;
+    }
+    if (wifi.connected) {
+        snprintf(out, cap, "已连接");
+        return;
+    }
+    if (wifi.configured && wifi.state == WifiServiceState::ConfiguredIdle) {
+        snprintf(out, cap, "已保存");
+        return;
+    }
+    snprintf(out, cap, "%s", wifi_service_state_name(wifi.state));
+}
+
+// 连接页唯一 Wi-Fi 入口的右侧取值：关闭 / 关闭·未配置 / 已连接 / 已保存 / 具体状态名。
+static void format_wifi_entry_value(const DeviceSettingsSnapshot &settings, char *out, size_t cap)
+{
+    if (out == nullptr || cap == 0U) return;
+    if (!settings.wifi_enabled) {
+        snprintf(out, cap, "%s", wifi_service_has_credentials() ? "关闭" : "关闭·未配置");
+        return;
+    }
+    format_wifi_state_text(settings, out, cap);
+}
+
+// Wi-Fi 菜单页开关行的右侧取值：统一为「开·状态 / 关·状态」，关闭时必须如实显示“关”。
+static void format_wifi_switch_value(const DeviceSettingsSnapshot &settings, char *out, size_t cap)
+{
+    if (out == nullptr || cap == 0U) return;
+    char state[48] = {};
+    format_wifi_state_text(settings, state, sizeof(state));
+    snprintf(out, cap, "%s·%s", settings.wifi_enabled ? "开" : "关",
+             state[0] != '\0' ? state : "未配置");
+}
+
+// 进入 Wi-Fi 菜单页时主动发起一次扫描：扫描本身不依赖开关状态，
+// 关闭状态下也允许先浏览周围网络；射频被占用（已连接／切换中／正在扫描）时静默跳过。
+static void wifi_menu_kick_scan()
+{
+    WifiServiceSnapshot wifi = {};
+    if (wifi_service_get_snapshot(&wifi) && (wifi.connected || wifi.transition_running)) return;
+    WifiScanSnapshot scan = {};
+    if (wifi_service_get_scan_snapshot(&scan) && scan.scanning) return;
+    const esp_err_t ret = wifi_service_scan_start();
+    if (ret != ESP_OK) {
+        ESP_LOGW(TAG, "进入Wi-Fi菜单未能启动扫描：%s", esp_err_to_name(ret));
+    }
+}
+
+// 连接页唯一 Wi-Fi 入口：进入 Wi-Fi 菜单页（开关 + 扫描 + 选网 + 删除）并尽量发起一次扫描。
+// 这里不再改写开关状态，开关行会在菜单页内如实显示“关”，由用户显式开启。
+static void wifi_pick_network_click_cb(lv_event_t *event)
+{
+    if (!click_is_valid(event)) return;
+    if (g_page != SettingsPage::Connection && g_page != SettingsPage::WifiList) return;
+
+    WifiServiceSnapshot wifi = {};
+    if (wifi_service_get_snapshot(&wifi) && wifi.transition_running) {
+        ESP_LOGW(TAG, "Wi-Fi正在切换中，暂不能选择网络");
+    }
+    wifi_menu_kick_scan();
+    show_page(SettingsPage::WifiList);
+}
+
+// Wi-Fi 菜单页的开关行：开启后留在本页并触发扫描，关闭后留在本页并显示关闭状态。
 static void wifi_switch_click_cb(lv_event_t *event)
 {
-    if (!click_is_valid(event) || g_page != SettingsPage::Connection) return;
+    if (!click_is_valid(event)) return;
+    if (g_page != SettingsPage::Connection && g_page != SettingsPage::WifiList) return;
 
     DeviceSettingsSnapshot settings = {};
     if (!device_settings_get_snapshot(&settings)) return;
@@ -2233,8 +2346,24 @@ static void wifi_switch_click_cb(lv_event_t *event)
     const bool requested = !settings.wifi_enabled;
     const bool old_ble = settings.ble_enabled;
     const bool old_wifi = settings.wifi_enabled;
-    if (requested && !wifi_service_has_credentials()) {
-        ESP_LOGW(TAG, "Wi-Fi尚未配置：请先开启BLE并由手机下发SSID/密码");
+    if (requested) {
+        // 开启 Wi-Fi：先落盘开关再启动扫描；扫描收口后由 wifi_service 按已保存凭据决定连接。
+        // 开关位于菜单页内，切换后必须留在本页，只重建行文本，不能把用户踢回上一级。
+        const esp_err_t persist_ret = device_settings_set_wireless_enabled(false, true);
+        if (persist_ret != ESP_OK) {
+            ESP_LOGW(TAG, "保存无线开关失败：%s", esp_err_to_name(persist_ret));
+            return;
+        }
+        wifi_service_set_ble_fallback_enabled(false);
+        const esp_err_t scan_ret = wifi_service_scan_start();
+        if (scan_ret != ESP_OK) {
+            (void)device_settings_set_wireless_enabled(old_ble, old_wifi);
+            wifi_service_set_ble_fallback_enabled(old_ble);
+            ESP_LOGW(TAG, "Wi-Fi扫描未能启动：%s", esp_err_to_name(scan_ret));
+            ui_common_show_notice("Wi-Fi扫描未能启动", esp_err_to_name(scan_ret));
+            return;
+        }
+        show_page(SettingsPage::WifiList);
         return;
     }
 
@@ -2275,6 +2404,280 @@ static void wifi_switch_click_cb(lv_event_t *event)
 
     ESP_LOGI(TAG, "Wi-Fi开关：Wi-Fi=%s BLE=%s",
         requested ? "开" : "关", requested ? "关" : (old_ble ? "开" : "关"));
+
+    // 关闭同样留在 Wi-Fi 菜单页：整页重建让开关行立刻显示“关”，无需用户返回再进入。
+    show_page(SettingsPage::WifiList);
+}
+
+// “删除已保存网络”行右侧显示当前保存的 SSID；没有凭据时显示“无”。
+static void format_saved_wifi_ssid(char *out, size_t cap)
+{
+    if (out == nullptr || cap == 0U) return;
+    WifiServiceSnapshot wifi = {};
+    if (wifi_service_has_credentials() && wifi_service_get_snapshot(&wifi) &&
+        wifi.ssid[0] != '\0') {
+        snprintf(out, cap, "%s", wifi.ssid);
+        return;
+    }
+    snprintf(out, cap, "无");
+}
+
+// 删除已保存的 Wi-Fi：清除 NVS 中的 SSID/密码并关闭 Wi-Fi 开关，
+// 收尾（取消扫描/释放射频/按 BLE 保存值恢复蓝牙）由 wifi_service 的 Worker 完成。
+static void wifi_forget_network_click_cb(lv_event_t *event)
+{
+    if (!click_is_valid(event)) return;
+    if (g_page != SettingsPage::Connection && g_page != SettingsPage::WifiList) return;
+
+    if (!wifi_service_has_credentials()) {
+        ui_common_show_notice("没有已保存的 Wi-Fi", "请先在Wi-Fi菜单中选择并连接");
+        return;
+    }
+    WifiServiceSnapshot wifi = {};
+    (void)wifi_service_get_snapshot(&wifi);
+    if (wifi.transition_running) {
+        ui_common_show_notice("Wi-Fi正在切换中", "请等待当前操作完成后再删除");
+        return;
+    }
+
+    const esp_err_t ret = wifi_service_clear_credentials();
+    if (ret != ESP_OK) {
+        ESP_LOGW(TAG, "删除已保存Wi-Fi失败：%s", esp_err_to_name(ret));
+        ui_common_show_notice("删除失败", esp_err_to_name(ret));
+        return;
+    }
+    // 凭据已从 RAM 摘除，重建当前页并以最新 device_settings 快照刷新开关状态。
+    const SettingsPage current = g_page;
+    show_page(current);
+    ui_common_show_notice("已删除保存的 Wi-Fi", "Wi-Fi已关闭，按蓝牙保存状态恢复");
+    ESP_LOGI(TAG, "已删除保存的Wi-Fi：页面=%s", page_title(current));
+}
+
+// ---------------- R47：Wi-Fi 列表 / 密码页 ----------------
+
+// 信号强度只区分弱/中/强；加密方式无法细分时统一显示“加密”，开放网络显示“开放”。
+static void format_wifi_scan_value(const WifiScanEntry &entry, char *out, size_t cap)
+{
+    if (out == nullptr || cap == 0U) return;
+    const char *strength = entry.rssi >= -55 ? "强" : (entry.rssi >= -70 ? "中" : "弱");
+    snprintf(out, cap, "%s·%s", strength, entry.secure ? "加密" : "开放");
+}
+
+// 扫描状态签名：只有状态真的变化时才重建列表页，避免每 500ms 抖动刷新。
+// 开关行的 Wi-Fi 服务状态也参与签名，「开·连接中」→「开·已连接」才能在刷新里跟上。
+static uint32_t wifi_scan_state_signature()
+{
+    WifiScanSnapshot scan = {};
+    if (!wifi_service_get_scan_snapshot(&scan)) return 0U;
+    uint32_t signature = scan.scanning ? 1U : 0U;
+    if (scan.done) signature |= 2U;
+    signature |= static_cast<uint32_t>(scan.count) << 4;
+    signature |= static_cast<uint32_t>(scan.last_error & 0xFF) << 20;
+    WifiServiceSnapshot wifi = {};
+    if (wifi_service_get_snapshot(&wifi)) {
+        signature |= (static_cast<uint32_t>(wifi.state) & 0x0FU) << 12;
+        if (wifi.connected) signature |= 1U << 16;
+        if (wifi.transition_running) signature |= 1U << 17;
+    }
+    return signature;
+}
+
+static void wifi_entry_click_cb(lv_event_t *event)
+{
+    if (!click_is_valid(event) || g_page != SettingsPage::WifiList) return;
+    // user_data 编码的是“行号 = 快照索引 + 1”，与蓝牙设备选择保持一致。
+    const uintptr_t raw = reinterpret_cast<uintptr_t>(lv_event_get_user_data(event));
+    if (raw == 0U) return;
+    WifiScanSnapshot scan = {};
+    if (!wifi_service_get_scan_snapshot(&scan) || raw > scan.count) return;
+    const WifiScanEntry &entry = scan.entries[raw - 1U];
+    if (entry.ssid[0] == '\0') return;
+
+    memcpy(g_wifi_selected_ssid, entry.ssid, sizeof(g_wifi_selected_ssid));
+    g_wifi_selected_ssid[sizeof(g_wifi_selected_ssid) - 1U] = '\0';
+    show_page(SettingsPage::WifiPassword);
+}
+
+// Wi-Fi 菜单页：0 号开关行、1 号扫描状态行、2 号起 SSID 列表，最后一行为“删除已保存网络”。
+static void create_wifi_list_page()
+{
+    WifiScanSnapshot scan = {};
+    (void)wifi_service_get_scan_snapshot(&scan);
+
+    DeviceSettingsSnapshot settings = {};
+    (void)device_settings_get_snapshot(&settings);
+    char switch_value[64] = {};
+    format_wifi_switch_value(settings, switch_value, sizeof(switch_value));
+    add_clickable_detail_row(0, "Wi-Fi开关", switch_value, SettingsDetailIcon::Wifi,
+        wifi_switch_click_cb);
+
+    char status[64] = {};
+    if (scan.scanning) {
+        snprintf(status, sizeof(status), "正在扫描…");
+    } else if (scan.last_error != ESP_OK) {
+        snprintf(status, sizeof(status), "扫描失败：%s", esp_err_to_name(scan.last_error));
+    } else if (scan.done) {
+        snprintf(status, sizeof(status), "发现 %u 个网络", static_cast<unsigned>(scan.count));
+    } else {
+        snprintf(status, sizeof(status), "等待扫描");
+    }
+    add_detail_row(1, "扫描状态", status, SettingsDetailIcon::Wifi);
+
+    if (scan.count == 0U) {
+        add_detail_row(
+            2,
+            scan.scanning ? "正在搜索…" : "未发现可用网络",
+            scan.scanning ? "请稍候" : "点击返回",
+            SettingsDetailIcon::Wifi,
+            false);
+    } else {
+        for (uint16_t index = 0U; index < scan.count; ++index) {
+            const WifiScanEntry &entry = scan.entries[index];
+            char value[32] = {};
+            format_wifi_scan_value(entry, value, sizeof(value));
+            (void)create_row(
+                detail_parent(),
+                detail_row_y(static_cast<int16_t>(index + 2U)),
+                kDetailRowHeight,
+                entry.ssid,
+                value,
+                SettingsDetailIcon::Wifi,
+                true,
+                wifi_entry_click_cb,
+                reinterpret_cast<void *>(static_cast<uintptr_t>(index + 1U)));
+        }
+    }
+
+    // 列表底部同样提供删除入口，方便选网时直接清除已保存的凭据。
+    char ssid_value[40] = {};
+    format_saved_wifi_ssid(ssid_value, sizeof(ssid_value));
+    add_clickable_detail_row(
+        static_cast<int16_t>(2U + (scan.count > 0U ? scan.count : 1U)),
+        "删除已保存网络",
+        ssid_value,
+        SettingsDetailIcon::Wifi,
+        wifi_forget_network_click_cb);
+    g_wifi_list_displayed_state = wifi_scan_state_signature();
+}
+
+static lv_obj_t *create_wifi_page_button(
+    int16_t x,
+    int16_t y,
+    int16_t width,
+    int16_t height,
+    const char *text,
+    lv_event_cb_t callback)
+{
+    lv_obj_t *button = lv_button_create(g_content);
+    if (button == nullptr) return nullptr;
+    ui_common_lock_object(button);
+    lv_obj_set_size(button, width, height);
+    lv_obj_set_pos(button, x, y);
+    lv_obj_set_style_radius(button, 12, 0);
+    lv_obj_set_style_border_width(button, 1, 0);
+    lv_obj_set_style_border_color(button, lv_color_hex(kRowBorderRgb), 0);
+    lv_obj_set_style_bg_color(button, lv_color_hex(kRowRgb), 0);
+    lv_obj_set_style_bg_opa(button, LV_OPA_COVER, 0);
+    lv_obj_add_event_cb(button, callback, LV_EVENT_CLICKED, nullptr);
+    lv_obj_t *label = make_label(button, text, kHeaderRgb, LV_TEXT_ALIGN_CENTER);
+    if (label != nullptr) lv_obj_center(label);
+    return button;
+}
+
+// 按键按下时抢占手势通道，避免连点时被识别成翻页手势。
+static void wifi_keypad_capture_cb(lv_event_t *event)
+{
+    if (event == nullptr) return;
+    const lv_event_code_t code = lv_event_get_code(event);
+    if (code == LV_EVENT_PRESSED) {
+        gesture_router_set_control_capture(true);
+    } else if (code == LV_EVENT_RELEASED || code == LV_EVENT_PRESS_LOST) {
+        gesture_router_set_control_capture(false);
+    }
+}
+
+static void wifi_password_cancel_cb(lv_event_t *event)
+{
+    if (!click_is_valid(event) || g_page != SettingsPage::WifiPassword) return;
+    tap_text_keypad_reset(&g_wifi_password_keypad);
+    show_page(SettingsPage::WifiList);
+}
+
+static void wifi_password_confirm_cb(lv_event_t *event)
+{
+    if (!click_is_valid(event) || g_page != SettingsPage::WifiPassword) return;
+    if (g_wifi_selected_ssid[0] == '\0') {
+        ui_common_show_notice("未选择Wi-Fi", "请返回列表重新选择网络");
+        return;
+    }
+    const char *raw = g_wifi_password_textarea != nullptr
+        ? lv_textarea_get_text(g_wifi_password_textarea) : nullptr;
+    // 凭据只交给 wifi_service（内部复制到 RAM 后异步落盘），绝不打日志。
+    const esp_err_t ret = wifi_service_submit_credentials(
+        g_wifi_selected_ssid, raw != nullptr ? raw : "");
+    if (ret != ESP_OK) {
+        ui_common_show_notice("Wi-Fi保存失败", esp_err_to_name(ret));
+        return;
+    }
+    tap_text_keypad_reset(&g_wifi_password_keypad);
+    ui_common_show_notice("正在连接Wi-Fi", g_wifi_selected_ssid);
+    // 确定后回到 Wi-Fi 菜单页，开关行会随服务状态刷新为“开·连接中”→“开·已连接”。
+    show_page(SettingsPage::WifiList);
+}
+
+static void create_wifi_password_page()
+{
+    lv_obj_t *ssid_label = make_label(g_content, g_wifi_selected_ssid, kValueRgb, LV_TEXT_ALIGN_LEFT);
+    if (ssid_label != nullptr) {
+        lv_obj_set_width(ssid_label, kContentWidth);
+        lv_label_set_long_mode(ssid_label, LV_LABEL_LONG_DOT);
+        lv_obj_set_pos(ssid_label, 0, 0);
+    }
+
+    g_wifi_password_textarea = lv_textarea_create(g_content);
+    if (g_wifi_password_textarea != nullptr) {
+        lv_obj_set_pos(g_wifi_password_textarea, 0, 24);
+        lv_obj_set_size(g_wifi_password_textarea, 264, 44);
+        lv_textarea_set_one_line(g_wifi_password_textarea, true);
+        // WPA 密码最长 63 字符；开放网络留空即可。
+        lv_textarea_set_max_length(g_wifi_password_textarea, 63);
+        // 输入框使用 LVGL 西文字体（ASCII 全覆盖），所以不能把中文提示塞进 placeholder，
+        // 否则会显示成方块；提示改用下面的中文字体标签。
+        lv_textarea_set_cursor_pos(g_wifi_password_textarea, LV_TEXTAREA_CURSOR_LAST);
+        lv_obj_set_style_text_font(g_wifi_password_textarea, lv_font_default(), 0);
+        lv_obj_set_style_text_color(g_wifi_password_textarea, lv_color_hex(kHeaderRgb), 0);
+        lv_obj_set_style_bg_color(g_wifi_password_textarea, lv_color_hex(0x0E1726), 0);
+        lv_obj_set_style_bg_opa(g_wifi_password_textarea, LV_OPA_COVER, 0);
+        lv_obj_set_style_border_color(g_wifi_password_textarea, lv_color_hex(kRowBorderRgb), 0);
+        lv_obj_set_style_radius(g_wifi_password_textarea, 10, 0);
+    }
+
+    // 中文提示放在输入框下方（输入框本身用西文字体，中文会变方块）。
+    lv_obj_t *password_hint = make_label(
+        g_content, "密码最长63位，开放网络留空直接确定", kMutedRgb, LV_TEXT_ALIGN_LEFT);
+    if (password_hint != nullptr) {
+        lv_obj_set_width(password_hint, kContentWidth);
+        lv_obj_set_pos(password_hint, 0, 72);
+    }
+
+    create_wifi_page_button(272, 24, 72, 44, "确定", wifi_password_confirm_cb);
+    create_wifi_page_button(352, 24, 72, 44, "取消", wifi_password_cancel_cb);
+
+    // 键盘占内容区下部（y=110，高 200，内容区高 360），输入框与按钮都在其上方。
+    if (g_wifi_password_textarea == nullptr) return;
+    if (!tap_text_keypad_create(
+            &g_wifi_password_keypad, g_content, 0, 110, kContentWidth, 200,
+            g_wifi_password_textarea, 63, "密码已达长度上限")) {
+        ESP_LOGW(TAG, "创建Wi-Fi密码键盘失败");
+        return;
+    }
+    for (uint8_t index = 0U; index < QUICK_INDEX_KEY_COUNT; ++index) {
+        lv_obj_add_event_cb(
+            g_wifi_password_keypad.keyboard.buttons[index],
+            wifi_keypad_capture_cb,
+            LV_EVENT_ALL,
+            nullptr);
+    }
 }
 
 static void nas_catalog_sync_click_cb(lv_event_t *event)
@@ -2409,20 +2812,11 @@ static void create_connection_page(const DeviceSettingsSnapshot &settings)
     add_clickable_detail_row(2, "蓝牙", settings.ble_enabled ? "已开启" : "已关闭",
                              SettingsDetailIcon::Bluetooth, bluetooth_settings_click_cb);
 
-    WifiServiceSnapshot wifi = {};
-    char wifi_value[64] = "关闭";
-    if (settings.wifi_enabled && wifi_service_get_snapshot(&wifi)) {
-        if (wifi.connected) {
-            snprintf(wifi_value, sizeof(wifi_value), "已连接");
-        } else if (wifi.configured && wifi.state == WifiServiceState::ConfiguredIdle) {
-            snprintf(wifi_value, sizeof(wifi_value), "已保存");
-        } else {
-            snprintf(wifi_value, sizeof(wifi_value), "%s", wifi_service_state_name(wifi.state));
-        }
-    } else if (!settings.wifi_enabled && !wifi_service_has_credentials()) {
-        snprintf(wifi_value, sizeof(wifi_value), "关闭·未配置");
-    }
-    add_clickable_detail_row(3, "Wi-Fi开关", wifi_value, SettingsDetailIcon::Wifi, wifi_switch_click_cb);
+    // Wi-Fi 全部功能收进菜单页：连接页只保留一行入口，右侧取值显示开关与连接状态。
+    char wifi_value[64] = {};
+    format_wifi_entry_value(settings, wifi_value, sizeof(wifi_value));
+    add_clickable_detail_row(3, "Wi-Fi", wifi_value, SettingsDetailIcon::Wifi,
+        wifi_pick_network_click_cb);
 
     char nas_value[64] = {};
     format_nas_catalog_value(nas_value, sizeof(nas_value));
@@ -3174,6 +3568,12 @@ static void show_page(SettingsPage page)
     app_launcher_overlay_hide();
     close_output_mode_menu();
     brightness_disarm();
+    // 离开 Wi-Fi 列表页（既不是回到本页、也不是进入密码页）时必须立刻释放射频，
+    // 否则 BLE 会长时间不可用。
+    if (g_page == SettingsPage::WifiList && page != SettingsPage::WifiList &&
+        page != SettingsPage::WifiPassword) {
+        (void)wifi_service_scan_cancel();
+    }
     lv_obj_clean(g_content);
     clear_detail_value_refs();
     if (page != SettingsPage::BluetoothDevices)
@@ -3203,6 +3603,10 @@ static void show_page(SettingsPage page)
         case SettingsPage::ElectronicFlow: create_electronic_flow_page(settings); break;
         case SettingsPage::System: create_system_page(settings); break;
         case SettingsPage::About: create_about_page(); break;
+        case SettingsPage::WifiList: create_wifi_list_page(); break;
+        case SettingsPage::WifiPassword: create_wifi_password_page(); break;
+        case SettingsPage::Count:
+        default: break;
     }
     settings_update_vertical_adjust_channel();
     lv_obj_invalidate(g_content);
@@ -3302,24 +3706,12 @@ static void refresh_timer_cb(lv_timer_t *timer)
                 settings.ble_enabled ? "已开启" : "已关闭");
         }
 
+        // 连接页只剩一行 Wi-Fi 入口：开关与连接状态合并进该行右侧取值。
         if (g_detail_values[3] != nullptr) {
-            if (!settings.wifi_enabled) {
-                lv_label_set_text(g_detail_values[3],
-                    wifi_service_has_credentials() ? "关闭" : "关闭·未配置");
-            } else {
-                WifiServiceSnapshot wifi = {};
-                if (wifi_service_get_snapshot(&wifi)) {
-                    if (wifi.connected) {
-                        snprintf(value, sizeof(value), "已连接");
-                    } else if (wifi.configured && wifi.state == WifiServiceState::ConfiguredIdle) {
-                        snprintf(value, sizeof(value), "已保存");
-                    } else {
-                        snprintf(value, sizeof(value), "%s", wifi_service_state_name(wifi.state));
-                    }
-                    lv_label_set_text(g_detail_values[3], value);
-                }
-            }
+            format_wifi_entry_value(settings, value, sizeof(value));
+            lv_label_set_text(g_detail_values[3], value);
         }
+        // NAS曲库更新行随 Wi-Fi 行的合并前移到索引 4。
         if (g_detail_values[4] != nullptr) {
             format_nas_catalog_value(value, sizeof(value));
             lv_label_set_text(g_detail_values[4], value);
@@ -3384,6 +3776,18 @@ static void refresh_timer_cb(lv_timer_t *timer)
         if (list.revision != g_bt_list_displayed_revision ||
             bluetooth_devices_state_signature() != g_bt_list_displayed_state) {
             show_page(SettingsPage::BluetoothDevices);
+        }
+    }
+    if (g_page == SettingsPage::WifiList) {
+        // 0 号开关行的文本先就地刷新（开关/连接状态），扫描或服务状态变化时才整页重建，
+        // 与蓝牙设备列表保持同一套刷新方式。
+        DeviceSettingsSnapshot settings = {};
+        if (device_settings_get_snapshot(&settings) && g_detail_values[0] != nullptr) {
+            format_wifi_switch_value(settings, value, sizeof(value));
+            lv_label_set_text(g_detail_values[0], value);
+        }
+        if (wifi_scan_state_signature() != g_wifi_list_displayed_state) {
+            show_page(SettingsPage::WifiList);
         }
     }
     if (g_page == SettingsPage::About) {
@@ -3559,6 +3963,7 @@ static esp_err_t settings_enter()
     g_bt_scan_on_entry_pending = false;
     g_bt_list_displayed_revision = UINT32_MAX;
     g_bt_list_displayed_state = UINT32_MAX;
+    g_wifi_list_displayed_state = UINT32_MAX;
     g_music_scope_dirty[0] = false;
     g_music_scope_dirty[1] = false;
     g_music_source_dirty = false;
@@ -3583,6 +3988,10 @@ static esp_err_t settings_enter()
 static esp_err_t settings_leave(AppRunState next_state)
 {
     if (next_state != AppRunState::Stopped) return ESP_ERR_NOT_SUPPORTED;
+    // 停在 Wi-Fi 列表/密码页时离开 App：必须归还射频，避免 BLE 长时间不可用。
+    if (g_page == SettingsPage::WifiList || g_page == SettingsPage::WifiPassword) {
+        (void)wifi_service_scan_cancel();
+    }
     // 会话内只预览/滚选；真正离开Settings时才提交一次NVS并切换播放器范围。
     music_player_commit_on_exit();
     electronic_flow_commit_on_exit();

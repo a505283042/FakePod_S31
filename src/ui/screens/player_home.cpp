@@ -19,6 +19,7 @@
 #include "artwork/cover_surface_cache.h"
 #include "cassette_view.h"
 #include "board_pins.h"
+#include "clock_service.h"
 #include "display_bounded_spi.h"
 #include "font/font_manager.h"
 #include "gesture/gesture_router.h"
@@ -244,6 +245,9 @@ static lv_timer_t *g_overlay_timer = nullptr;
 static bool g_overlay_visible = false;
 static lv_obj_t *g_visual_mode_button = nullptr;
 static lv_obj_t *g_visual_mode_label = nullptr;
+static lv_obj_t *g_overlay_clock_label = nullptr;   // 控制页时间+星期，与视觉模式按钮同行
+static lv_obj_t *g_overlay_date_label = nullptr;    // 同一行最右侧：月-日
+static lv_timer_t *g_overlay_clock_timer = nullptr;
 
 static lv_obj_t *g_launcher = nullptr;
 static lv_obj_t *g_launcher_backdrop = nullptr;
@@ -2787,6 +2791,47 @@ static bool player_home_finish_cassette_controls_present_if_ready()
     return true;
 }
 
+// 控制页同一行左侧：日期（月-日 星期）与时间（时:分），时间源直接读 RTC。
+static void player_home_refresh_overlay_clock()
+{
+    if (g_overlay_clock_label == nullptr) return;
+
+    Pcf85063DateTime now = {};
+    bool valid = false;
+    if (clock_service_get_datetime(&now, &valid) != ESP_OK || !valid ||
+        now.month < 1U || now.month > 12U) {
+        player_home_label_set_text_if_changed(g_overlay_clock_label, "--:--");
+        return;
+    }
+
+    // RTC 驱动不提供星期寄存器，这里用萨基姆公式由年月日推算（0=周日）。
+    static constexpr const char *kWeekNames[7] =
+        {"周日", "周一", "周二", "周三", "周四", "周五", "周六"};
+    static constexpr uint8_t kMonthCode[12] = {0U, 3U, 2U, 5U, 0U, 3U, 5U, 1U, 4U, 6U, 2U, 4U};
+    const uint16_t y = now.month < 3U ? static_cast<uint16_t>(now.year - 1U) : now.year;
+    const uint8_t week = static_cast<uint8_t>(
+        (y + y / 4U - y / 100U + y / 400U + kMonthCode[now.month - 1U] + now.day) % 7U);
+
+    char date_text[24] = {};
+    snprintf(date_text, sizeof(date_text), "%02u-%02u %s",
+        static_cast<unsigned>(now.month), static_cast<unsigned>(now.day), kWeekNames[week]);
+    player_home_label_set_text_if_changed(g_overlay_clock_label, date_text);
+
+    if (g_overlay_date_label != nullptr) {
+        char clock_text[16] = {};
+        snprintf(clock_text, sizeof(clock_text), "%02u:%02u",
+            static_cast<unsigned>(now.hour), static_cast<unsigned>(now.minute));
+        player_home_label_set_text_if_changed(g_overlay_date_label, clock_text);
+    }
+}
+
+static void player_home_overlay_clock_timer_cb(lv_timer_t *timer)
+{
+    (void)timer;
+    if (!g_overlay_visible) return;
+    player_home_refresh_overlay_clock();
+}
+
 static void player_home_overlay_show()
 {
     if (g_overlay == nullptr) {
@@ -2824,6 +2869,11 @@ static void player_home_overlay_show()
         }
         player_home_overlay_end_atomic_transition(batch);
     }
+    // 控制页只在短暂可见期间刷新时钟，隐藏时暂停定时器，避免后台每秒醒来。
+    player_home_refresh_overlay_clock();
+    if (g_overlay_clock_timer != nullptr) {
+        lv_timer_resume(g_overlay_clock_timer);
+    }
     player_home_overlay_arm_timeout();
 }
 
@@ -2840,6 +2890,9 @@ static void player_home_overlay_hide()
     g_cassette_controls_present_pending = false;
     if (g_overlay_timer != nullptr) {
         lv_timer_pause(g_overlay_timer);
+    }
+    if (g_overlay_clock_timer != nullptr) {
+        lv_timer_pause(g_overlay_clock_timer);
     }
     cassette_view_set_controls_visible(false);
 
@@ -4184,7 +4237,7 @@ static void player_home_refresh_visual_mode_button()
     if (g_visual_mode_label == nullptr) return;
     player_home_label_set_text_if_changed(
         g_visual_mode_label,
-        g_music_visual_mode == MusicVisualMode::Cassette ? "切换到封面" : "切换到磁带");
+        g_music_visual_mode == MusicVisualMode::Cassette ? "封面" : "磁带");
 }
 
 static bool player_home_finish_cassette_switch_if_ready()
@@ -4629,6 +4682,8 @@ void player_home_create(lv_obj_t *screen)
     g_cassette_controls_present_pending = false;
     g_visual_mode_button = nullptr;
     g_visual_mode_label = nullptr;
+    g_overlay_clock_label = nullptr;
+    g_overlay_date_label = nullptr;
     g_last_loop_mode_valid = false;
     g_overlay_backdrop = nullptr;
     g_launcher = nullptr;
@@ -4920,16 +4975,38 @@ void player_home_create(lv_obj_t *screen)
     lv_obj_set_style_bg_color(g_volume_slider, lv_color_hex(0xFFFFFF), LV_PART_KNOB);
     lv_obj_set_style_bg_opa(g_volume_slider, LV_OPA_COVER, LV_PART_KNOB);
 
-    // 视觉模式入口移到音量条下方，并扩大触摸面积。
-    // 这样不占用四向手势，也避免原 76x28 小按钮难以命中。
+    // 视觉模式入口：文字缩写为「磁带」「封面」，放在这一行的中间。
     g_visual_mode_button = player_home_create_pill_button(
-        g_overlay, 160, 42, "切换到磁带", &g_visual_mode_label);
-    lv_obj_set_pos(g_visual_mode_button, 150, 404);
+        g_overlay, 96, 42, "磁带", &g_visual_mode_label);
+    lv_obj_set_pos(g_visual_mode_button, 182, 404);
     lv_obj_set_style_bg_opa(g_visual_mode_button, 46, 0);
-    // C2.4.7：视觉仍保持 160x42，但把实际命中区向四周扩 15px。
-    // 最终约 190x72；向上覆盖到不可触摸的音量条下沿，按钮更容易命中，界面外观不变。
-    lv_obj_set_ext_click_area(g_visual_mode_button, 15);
+    // 视觉仍保持 96x42，命中区向四周扩 12px，避免小按钮难点。
+    lv_obj_set_ext_click_area(g_visual_mode_button, 12);
     lv_obj_add_event_cb(g_visual_mode_button, player_home_visual_mode_cb, LV_EVENT_CLICKED, nullptr);
+
+    // 同一行从左到右：月-日 星期、视觉模式按钮、时钟（时:分）。
+    g_overlay_clock_label = player_home_create_label(
+        g_overlay, "", lv_color_hex(0xE3E8F0), font_manager_get_ui_font());
+    if (g_overlay_clock_label != nullptr) {
+        lv_obj_set_width(g_overlay_clock_label, 152);
+        lv_obj_set_height(g_overlay_clock_label, 42);
+        lv_obj_set_pos(g_overlay_clock_label, 20, 404);
+        lv_obj_set_style_text_align(g_overlay_clock_label, LV_TEXT_ALIGN_LEFT, 0);
+    }
+    g_overlay_date_label = player_home_create_label(
+        g_overlay, "", lv_color_hex(0xE3E8F0), font_manager_get_ui_font());
+    if (g_overlay_date_label != nullptr) {
+        lv_obj_set_width(g_overlay_date_label, 120);
+        lv_obj_set_height(g_overlay_date_label, 42);
+        lv_obj_set_pos(g_overlay_date_label, 320, 404);
+        lv_obj_set_style_text_align(g_overlay_date_label, LV_TEXT_ALIGN_RIGHT, 0);
+    }
+    if (g_overlay_clock_timer == nullptr) {
+        g_overlay_clock_timer = lv_timer_create(player_home_overlay_clock_timer_cb, 1000, nullptr);
+        if (g_overlay_clock_timer != nullptr) {
+            lv_timer_pause(g_overlay_clock_timer);  // 仅在控制页可见时运行
+        }
+    }
 
     // 同一状态行显示音量 / 无线状态 / 电量。无线图标只反映保存的开关意图：
     // BLE 或 Wi-Fi 开启时显示对应图标，运行期尚未 Ready 时用半透明提示；两者都关闭则隐藏。

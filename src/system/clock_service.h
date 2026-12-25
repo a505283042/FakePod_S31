@@ -23,6 +23,8 @@ struct ClockWakeSettings {
     uint8_t minute = 0U;
     uint8_t second = 0U;
     uint8_t week_mask = CLOCK_WEEKDAY_MASK_MON_FRI;
+    // 由 RTC 定时开机唤醒后是否自动开始播放。
+    bool auto_play = false;
 };
 
 enum class ClockNtpState : uint8_t {
@@ -52,6 +54,9 @@ void clock_service_get_wake_settings(ClockWakeSettings *out_settings);
 esp_err_t clock_service_set_wake_settings(const ClockWakeSettings &settings);
 // 根据当前 RTC 时间预览下一次唤醒；未启用时返回 ESP_ERR_INVALID_STATE。
 esp_err_t clock_service_get_next_wake(Pcf85063DateTime *out_time);
+// 仅当本次开机确实由 RTC Alarm 唤醒且设置里开启了自动启播时返回 true；
+// 结果只返回一次，调用方（运行期）据此决定是否在 READY 后开始播放。
+bool clock_service_consume_alarm_autoplay();
 
 // 共用软件关机在 PMIC 断电前调用。失败时调用方必须中止断电。
 esp_err_t clock_service_prepare_power_off();

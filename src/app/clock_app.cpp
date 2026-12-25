@@ -2,6 +2,8 @@
 
 #include <stdint.h>
 #include <stdio.h>
+#include <string.h>
+#include <strings.h>
 
 #include "app_launcher_overlay.h"
 #include "app_manager.h"
@@ -11,6 +13,7 @@
 #include "gesture/gesture_router.h"
 #include "lvgl.h"
 #include "ui_common.h"
+#include "widgets/tap_text_keypad.h"
 #include "wifi_service.h"
 
 namespace {
@@ -28,6 +31,16 @@ static constexpr uint8_t kManualDay = 2U;
 static constexpr uint8_t kManualHour = 3U;
 static constexpr uint8_t kManualMinute = 4U;
 static constexpr uint8_t kManualSecond = 5U;
+
+// 滚轮改为无限循环（LV_ROLLER_MODE_INFINITE）后，get_selected() 的原始索引
+// 可能超出选项数，因此所有读取点都要先按下面的选项数取模再换算数值。
+static constexpr uint32_t kYearFirst = 2026U;
+static constexpr uint32_t kYearOptionCount = 100U;   // 2026~2125，2026 年以前不再提供
+static constexpr uint32_t kMonthOptionCount = 12U;
+static constexpr uint32_t kDayOptionCount = 31U;
+static constexpr uint32_t kHourOptionCount = 24U;
+static constexpr uint32_t kMinuteOptionCount = 60U;
+static constexpr uint32_t kSecondOptionCount = 60U;
 
 enum class ClockPage : uint8_t {
     Home = 0,
@@ -53,12 +66,12 @@ static lv_obj_t *g_manual_rollers[6] = {};
 static lv_obj_t *g_wake_time_rollers[3] = {};
 static lv_obj_t *g_wake_mode_buttons[4] = {};
 static lv_obj_t *g_weekday_buttons[7] = {};
+static lv_obj_t *g_wake_autoplay_switch = nullptr;
 static ClockWakeSettings g_wake_edit = {};
 
 static lv_obj_t *g_wifi_label = nullptr;
 static lv_obj_t *g_ntp_state_label = nullptr;
 static lv_obj_t *g_ntp_textarea = nullptr;
-static lv_obj_t *g_ntp_keyboard = nullptr;
 static ClockNtpState g_ntp_observed_state = ClockNtpState::Idle;
 static bool g_ntp_observed_valid = false;
 
@@ -69,8 +82,13 @@ static char g_day_options[96] = {};
 static char g_hour_options[80] = {};
 static char g_minute_options[192] = {};
 static char g_second_options[192] = {};
+// 键盘直接写字符串，因此这里放开到所有键位能产生的字符；保存时再做一次合法性过滤。
 static constexpr char kNtpAcceptedChars[] =
-    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-_:";
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-_:/:@?=&";
+
+// NTP 服务器输入使用共享的三页多击键盘（widgets/tap_text_keypad）。
+// 三页字符由 k10 模式键循环切换：字母 -> 数字 -> 符号 -> 字母。
+static TapTextKeypad g_ntp_keypad = {};
 
 static void show_page(ClockPage page);
 
@@ -161,12 +179,14 @@ static lv_obj_t *make_roller(
 {
     lv_obj_t *roller = lv_roller_create(parent);
     if (roller == nullptr) return nullptr;
-    lv_roller_set_options(roller, options, LV_ROLLER_MODE_NORMAL);
+    // 无限循环模式按字体行高估算副本页数，先设字体再设选项。
+    lv_obj_set_style_text_font(roller, font_manager_get_ui_font(), 0);
+    // 无限循环：滚到末项后继续回到首项（59→0、12→1、23→0、31→1）。
+    lv_roller_set_options(roller, options, LV_ROLLER_MODE_INFINITE);
     lv_roller_set_visible_row_count(roller, 3U);
     lv_roller_set_selected(roller, selected, LV_ANIM_OFF);
     lv_obj_set_pos(roller, x, y);
     lv_obj_set_size(roller, width, height);
-    lv_obj_set_style_text_font(roller, font_manager_get_ui_font(), 0);
     lv_obj_set_style_text_align(roller, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_set_style_text_color(roller, lv_color_hex(kTextRgb), 0);
     lv_obj_set_style_bg_color(roller, lv_color_hex(0x0E1726), 0);
@@ -190,15 +210,73 @@ static void build_number_options(char *out, size_t size, int first, int last)
     }
 }
 
+// 无限循环模式下 lv_roller_get_selected() 的原始索引可能超出真实选项数，
+// 统一在此取模，保证换算出的数值始终落在有效范围内。
+static uint32_t roller_selected_mod(const lv_obj_t *roller, uint32_t option_count)
+{
+    if (roller == nullptr || option_count == 0U) return 0U;
+    return lv_roller_get_selected(roller) % option_count;
+}
+
+// 指定年月的最大天数：用于把手动校时里选到的非法日期（如 2 月 31 日）收敛到月末。
+static uint8_t days_in_month(uint16_t year, uint8_t month)
+{
+    static constexpr uint8_t kDays[12] =
+        {31U, 28U, 31U, 30U, 31U, 30U, 31U, 31U, 30U, 31U, 30U, 31U};
+    if (month < 1U || month > 12U) return 31U;
+    if (month != 2U) return kDays[month - 1U];
+    const bool leap = (year % 4U == 0U && year % 100U != 0U) || year % 400U == 0U;
+    return leap ? 29U : 28U;
+}
+
+// 手动校时：日的可设置天数随所选年月变化（2 月 28/29、4 月 30 …）。
+static bool g_updating_day_options = false;
+
+static void refresh_day_options()
+{
+    if (g_updating_day_options) return;
+    lv_obj_t *year_roller = g_manual_rollers[kManualYear];
+    lv_obj_t *month_roller = g_manual_rollers[kManualMonth];
+    lv_obj_t *day_roller = g_manual_rollers[kManualDay];
+    if (year_roller == nullptr || month_roller == nullptr || day_roller == nullptr) return;
+
+    const uint16_t year = static_cast<uint16_t>(
+        kYearFirst + roller_selected_mod(year_roller, kYearOptionCount));
+    const uint8_t month = static_cast<uint8_t>(
+        roller_selected_mod(month_roller, kMonthOptionCount) + 1U);
+    const uint8_t days = days_in_month(year, month);
+    if (days == 0U) return;
+
+    // 先记下当前选择，超出当月天数就收敛到月末，再重建选项。
+    const uint32_t day_index = lv_roller_get_selected(day_roller) % days;
+    build_number_options(g_day_options, sizeof(g_day_options), 1, static_cast<int>(days));
+    g_updating_day_options = true;
+    lv_roller_set_options(day_roller, g_day_options, LV_ROLLER_MODE_INFINITE);
+    lv_roller_set_selected(day_roller, day_index, LV_ANIM_OFF);
+    g_updating_day_options = false;
+}
+
+static void manual_date_changed_cb(lv_event_t *event)
+{
+    if (event == nullptr || lv_event_get_code(event) != LV_EVENT_VALUE_CHANGED) return;
+    refresh_day_options();
+}
+
 static void ensure_number_options()
 {
     if (g_options_ready) return;
-    build_number_options(g_year_options, sizeof(g_year_options), 2000, 2099);
-    build_number_options(g_month_options, sizeof(g_month_options), 1, 12);
-    build_number_options(g_day_options, sizeof(g_day_options), 1, 31);
-    build_number_options(g_hour_options, sizeof(g_hour_options), 0, 23);
-    build_number_options(g_minute_options, sizeof(g_minute_options), 0, 59);
-    build_number_options(g_second_options, sizeof(g_second_options), 0, 59);
+    build_number_options(g_year_options, sizeof(g_year_options),
+        static_cast<int>(kYearFirst), static_cast<int>(kYearFirst + kYearOptionCount - 1U));
+    build_number_options(g_month_options, sizeof(g_month_options),
+        1, static_cast<int>(kMonthOptionCount));
+    build_number_options(g_day_options, sizeof(g_day_options),
+        1, static_cast<int>(kDayOptionCount));
+    build_number_options(g_hour_options, sizeof(g_hour_options),
+        0, static_cast<int>(kHourOptionCount) - 1);
+    build_number_options(g_minute_options, sizeof(g_minute_options),
+        0, static_cast<int>(kMinuteOptionCount) - 1);
+    build_number_options(g_second_options, sizeof(g_second_options),
+        0, static_cast<int>(kSecondOptionCount) - 1);
     g_options_ready = true;
 }
 
@@ -212,10 +290,13 @@ static void clear_page_refs()
     for (auto &roller : g_wake_time_rollers) roller = nullptr;
     for (auto &button : g_wake_mode_buttons) button = nullptr;
     for (auto &button : g_weekday_buttons) button = nullptr;
+    g_wake_autoplay_switch = nullptr;
     g_wifi_label = nullptr;
     g_ntp_state_label = nullptr;
     g_ntp_textarea = nullptr;
-    g_ntp_keyboard = nullptr;
+    // 页面内容已被 lv_obj_clean 整体删除，键盘结构体必须同时归零，
+    // 否则会留下指向已销毁按键的悬空指针。
+    g_ntp_keypad = {};
     g_ntp_observed_valid = false;
 }
 
@@ -301,12 +382,25 @@ static void manual_save_cb(lv_event_t *event)
     }
 
     Pcf85063DateTime time = {};
-    time.year = static_cast<uint16_t>(2000U + lv_roller_get_selected(g_manual_rollers[kManualYear]));
-    time.month = static_cast<uint8_t>(1U + lv_roller_get_selected(g_manual_rollers[kManualMonth]));
-    time.day = static_cast<uint8_t>(1U + lv_roller_get_selected(g_manual_rollers[kManualDay]));
-    time.hour = static_cast<uint8_t>(lv_roller_get_selected(g_manual_rollers[kManualHour]));
-    time.minute = static_cast<uint8_t>(lv_roller_get_selected(g_manual_rollers[kManualMinute]));
-    time.second = static_cast<uint8_t>(lv_roller_get_selected(g_manual_rollers[kManualSecond]));
+    // 全部读取点先取模再换算，避免无限循环模式下的越界索引被当成真实数值。
+    time.year = static_cast<uint16_t>(
+        kYearFirst + roller_selected_mod(g_manual_rollers[kManualYear], kYearOptionCount));
+    time.month = static_cast<uint8_t>(
+        1U + roller_selected_mod(g_manual_rollers[kManualMonth], kMonthOptionCount));
+    const uint8_t picked_day = static_cast<uint8_t>(
+        1U + roller_selected_mod(g_manual_rollers[kManualDay], kDayOptionCount));
+    time.day = picked_day;
+    time.hour = static_cast<uint8_t>(
+        roller_selected_mod(g_manual_rollers[kManualHour], kHourOptionCount));
+    time.minute = static_cast<uint8_t>(
+        roller_selected_mod(g_manual_rollers[kManualMinute], kMinuteOptionCount));
+    time.second = static_cast<uint8_t>(
+        roller_selected_mod(g_manual_rollers[kManualSecond], kSecondOptionCount));
+
+    // 选到当月不存在的日期时按当月最大天数收敛，避免 RTC 写入非法日期。
+    const uint8_t max_day = days_in_month(time.year, time.month);
+    const bool day_clamped = time.day > max_day;
+    if (day_clamped) time.day = max_day;
     time.weekday = clock_service_weekday_for_date(time.year, time.month, time.day);
 
     const esp_err_t ret = clock_service_set_datetime(&time);
@@ -315,6 +409,12 @@ static void manual_save_cb(lv_event_t *event)
         return;
     }
     char detail[96] = {};
+    if (day_clamped) {
+        snprintf(detail, sizeof(detail), "%02u月没有%02u日，已按%02u日校时",
+            time.month, picked_day, time.day);
+        ui_common_show_notice("日期已修正", detail);
+        return;
+    }
     snprintf(detail, sizeof(detail), "%04u-%02u-%02u %02u:%02u:%02u",
         time.year, time.month, time.day, time.hour, time.minute, time.second);
     ui_common_show_notice("校时成功", detail);
@@ -351,15 +451,35 @@ static void create_manual_page()
     }
 
     const int32_t xs[3] = {20, 168, 316};
+    // 初始化恢复选中项同样取模，保证索引一定小于选项数。
+    const uint32_t year_index = now.year >= kYearFirst
+        ? static_cast<uint32_t>(now.year - kYearFirst) % kYearOptionCount : 0U;
+    const uint32_t month_index = now.month >= 1U
+        ? static_cast<uint32_t>(now.month - 1U) % kMonthOptionCount : 0U;
+    const uint32_t day_index = now.day >= 1U
+        ? static_cast<uint32_t>(now.day - 1U) % kDayOptionCount : 0U;
     g_manual_rollers[kManualYear] = create_manual_field(
-        "年", g_year_options, now.year >= 2000U && now.year <= 2099U ? now.year - 2000U : 0U, xs[0], 4);
+        "年", g_year_options, year_index, xs[0], 4);
     g_manual_rollers[kManualMonth] = create_manual_field(
-        "月", g_month_options, now.month >= 1U && now.month <= 12U ? now.month - 1U : 0U, xs[1], 4);
+        "月", g_month_options, month_index, xs[1], 4);
     g_manual_rollers[kManualDay] = create_manual_field(
-        "日", g_day_options, now.day >= 1U && now.day <= 31U ? now.day - 1U : 0U, xs[2], 4);
-    g_manual_rollers[kManualHour] = create_manual_field("时", g_hour_options, now.hour, xs[0], 176);
-    g_manual_rollers[kManualMinute] = create_manual_field("分", g_minute_options, now.minute, xs[1], 176);
-    g_manual_rollers[kManualSecond] = create_manual_field("秒", g_second_options, now.second, xs[2], 176);
+        "日", g_day_options, day_index, xs[2], 4);
+    g_manual_rollers[kManualHour] = create_manual_field(
+        "时", g_hour_options, static_cast<uint32_t>(now.hour) % kHourOptionCount, xs[0], 176);
+    g_manual_rollers[kManualMinute] = create_manual_field(
+        "分", g_minute_options, static_cast<uint32_t>(now.minute) % kMinuteOptionCount, xs[1], 176);
+    g_manual_rollers[kManualSecond] = create_manual_field(
+        "秒", g_second_options, static_cast<uint32_t>(now.second) % kSecondOptionCount, xs[2], 176);
+    // 年/月一改，日的选项立刻按当月实际天数重建。
+    if (g_manual_rollers[kManualYear] != nullptr) {
+        lv_obj_add_event_cb(g_manual_rollers[kManualYear], manual_date_changed_cb,
+            LV_EVENT_VALUE_CHANGED, nullptr);
+    }
+    if (g_manual_rollers[kManualMonth] != nullptr) {
+        lv_obj_add_event_cb(g_manual_rollers[kManualMonth], manual_date_changed_cb,
+            LV_EVENT_VALUE_CHANGED, nullptr);
+    }
+    refresh_day_options();
     make_button(g_content, 120, 344, 220, 40, "保存并校时", manual_save_cb);
 }
 
@@ -400,6 +520,13 @@ static void weekday_cb(lv_event_t *event)
     update_wake_controls();
 }
 
+static void wake_autoplay_cb(lv_event_t *event)
+{
+    if (event == nullptr || lv_event_get_code(event) != LV_EVENT_VALUE_CHANGED) return;
+    if (g_wake_autoplay_switch == nullptr) return;
+    g_wake_edit.auto_play = lv_obj_has_state(g_wake_autoplay_switch, LV_STATE_CHECKED);
+}
+
 static void wake_save_cb(lv_event_t *event)
 {
     if (!click_is_valid(event)) return;
@@ -411,18 +538,26 @@ static void wake_save_cb(lv_event_t *event)
         return;
     }
 
-    g_wake_edit.hour = static_cast<uint8_t>(lv_roller_get_selected(g_wake_time_rollers[0]));
-    g_wake_edit.minute = static_cast<uint8_t>(lv_roller_get_selected(g_wake_time_rollers[1]));
-    g_wake_edit.second = static_cast<uint8_t>(lv_roller_get_selected(g_wake_time_rollers[2]));
+    // 无限循环模式下仍按选项数取模，避免越界索引被当成时间值。
+    g_wake_edit.hour = static_cast<uint8_t>(
+        roller_selected_mod(g_wake_time_rollers[0], kHourOptionCount));
+    g_wake_edit.minute = static_cast<uint8_t>(
+        roller_selected_mod(g_wake_time_rollers[1], kMinuteOptionCount));
+    g_wake_edit.second = static_cast<uint8_t>(
+        roller_selected_mod(g_wake_time_rollers[2], kSecondOptionCount));
+    if (g_wake_autoplay_switch != nullptr) {
+        g_wake_edit.auto_play = lv_obj_has_state(g_wake_autoplay_switch, LV_STATE_CHECKED);
+    }
     const esp_err_t ret = clock_service_set_wake_settings(g_wake_edit);
     if (ret != ESP_OK) {
         ui_common_show_notice("定时设置保存失败", esp_err_to_name(ret));
         return;
     }
     char detail[96] = {};
-    snprintf(detail, sizeof(detail), "%s  %02u:%02u:%02u",
+    snprintf(detail, sizeof(detail), "%s  %02u:%02u:%02u  开机播放:%s",
         clock_service_wake_mode_name(g_wake_edit.mode),
-        g_wake_edit.hour, g_wake_edit.minute, g_wake_edit.second);
+        g_wake_edit.hour, g_wake_edit.minute, g_wake_edit.second,
+        g_wake_edit.auto_play ? "开" : "关");
     ui_common_show_notice("定时开机已保存", detail);
 }
 
@@ -439,7 +574,10 @@ static void create_wake_page()
     const int32_t xs[3] = {20, 168, 316};
     static constexpr const char *time_names[3] = {"时", "分", "秒"};
     const char *options[3] = {g_hour_options, g_minute_options, g_second_options};
-    const uint32_t selected[3] = {g_wake_edit.hour, g_wake_edit.minute, g_wake_edit.second};
+    const uint32_t selected[3] = {
+        static_cast<uint32_t>(g_wake_edit.hour) % kHourOptionCount,
+        static_cast<uint32_t>(g_wake_edit.minute) % kMinuteOptionCount,
+        static_cast<uint32_t>(g_wake_edit.second) % kSecondOptionCount};
     for (uint8_t i = 0U; i < 3U; ++i) {
         lv_obj_t *label = make_label(g_content, time_names[i], kSecondaryTextRgb);
         if (label != nullptr) {
@@ -456,7 +594,30 @@ static void create_wake_page()
         g_weekday_buttons[i] = make_button(g_content, 18 + i * 62, 252, 54, 42,
             week_names[i], weekday_cb, reinterpret_cast<void *>(static_cast<intptr_t>(i)));
     }
-    make_button(g_content, 120, 340, 220, 42, "保存定时设置", wake_save_cb);
+
+    // 开机自动启播与保存放同一行：左侧文字与开关，右侧保存按钮。
+    lv_obj_t *autoplay_label = make_label(g_content, "开机播放", kSecondaryTextRgb, LV_TEXT_ALIGN_LEFT);
+    if (autoplay_label != nullptr) {
+        lv_obj_set_width(autoplay_label, 104);
+        lv_obj_set_pos(autoplay_label, 14, 306);
+    }
+    g_wake_autoplay_switch = lv_switch_create(g_content);
+    if (g_wake_autoplay_switch != nullptr) {
+        lv_obj_set_pos(g_wake_autoplay_switch, 146, 300);
+        lv_obj_set_size(g_wake_autoplay_switch, 74, 38);
+        lv_obj_set_style_radius(g_wake_autoplay_switch, 19, 0);
+        lv_obj_set_style_border_width(g_wake_autoplay_switch, 1, 0);
+        lv_obj_set_style_border_color(g_wake_autoplay_switch, lv_color_hex(0x2B405F), 0);
+        lv_obj_set_style_bg_color(g_wake_autoplay_switch, lv_color_hex(kButtonRgb), 0);
+        lv_obj_set_style_bg_opa(g_wake_autoplay_switch, LV_OPA_COVER, 0);
+        lv_obj_set_style_bg_color(g_wake_autoplay_switch, lv_color_hex(0x16768A), LV_STATE_CHECKED);
+        lv_obj_set_style_bg_color(g_wake_autoplay_switch, lv_color_hex(0x57D9E8), LV_PART_KNOB);
+        if (g_wake_edit.auto_play) lv_obj_add_state(g_wake_autoplay_switch, LV_STATE_CHECKED);
+        lv_obj_add_event_cb(g_wake_autoplay_switch, control_capture_cb, LV_EVENT_ALL, nullptr);
+        lv_obj_add_event_cb(g_wake_autoplay_switch, wake_autoplay_cb, LV_EVENT_VALUE_CHANGED, nullptr);
+    }
+
+    make_button(g_content, 232, 298, 208, 44, "保存设置", wake_save_cb);
     update_wake_controls();
 }
 
@@ -511,17 +672,105 @@ static void ntp_sync_cb(lv_event_t *event)
     ui_common_show_notice("已开始网络对时", snapshot.server);
 }
 
+// ---------------- NTP 服务器输入键盘（共享三页多击键盘） ----------------
+
+// 键盘本体、多击窗口、删除键长按连删、".com"/"http://" 整串插入全部由
+// widgets/tap_text_keypad 提供，时钟页只保留 NTP 服务名的清洗规则。
+
+// NTP 服务名只允许字母数字与 ".-_:"；URL 里的 "/、@、?、=、&" 等一律过滤。
+static bool ntp_char_allowed(char ch)
+{
+    if ((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z')) return true;
+    return ch == '.' || ch == '-' || ch == '_' || ch == ':';
+}
+
+// 保存前清洗：剥掉 http:// 或 https:// 协议前缀，再过滤非法字符。
+static void ntp_server_sanitize(
+    const char *raw,
+    char *out,
+    size_t out_size,
+    bool *prefix_stripped,
+    bool *chars_filtered)
+{
+    if (prefix_stripped != nullptr) *prefix_stripped = false;
+    if (chars_filtered != nullptr) *chars_filtered = false;
+    if (out == nullptr || out_size == 0U) return;
+    out[0] = '\0';
+
+    const char *cursor = raw != nullptr ? raw : "";
+    if (strncasecmp(cursor, "https://", 8U) == 0) {
+        cursor += 8U;
+        if (prefix_stripped != nullptr) *prefix_stripped = true;
+    } else if (strncasecmp(cursor, "http://", 7U) == 0) {
+        cursor += 7U;
+        if (prefix_stripped != nullptr) *prefix_stripped = true;
+    }
+
+    size_t used = 0U;
+    for (; *cursor != '\0'; ++cursor) {
+        if (!ntp_char_allowed(*cursor)) {
+            if (chars_filtered != nullptr) *chars_filtered = true;
+            continue;
+        }
+        if (used + 1U >= out_size) {
+            if (chars_filtered != nullptr) *chars_filtered = true;
+            break;
+        }
+        out[used++] = *cursor;
+    }
+    out[used] = '\0';
+}
+
 static void ntp_server_save_cb(lv_event_t *event)
 {
     if (!click_is_valid(event) || g_ntp_textarea == nullptr) return;
-    const char *server = lv_textarea_get_text(g_ntp_textarea);
+
+    char server[CLOCK_NTP_SERVER_MAX] = {};
+    bool prefix_stripped = false;
+    bool chars_filtered = false;
+    ntp_server_sanitize(
+        lv_textarea_get_text(g_ntp_textarea), server, sizeof(server), &prefix_stripped, &chars_filtered);
+    tap_text_keypad_reset(&g_ntp_keypad);
+    if (server[0] == '\0') {
+        ui_common_show_notice("服务器名不能为空", "请先输入 NTP 服务器名称");
+        return;
+    }
+
     const esp_err_t ret = clock_service_set_ntp_server(server);
     if (ret != ESP_OK) {
         ui_common_show_notice("服务器保存失败", esp_err_to_name(ret));
         return;
     }
-    ui_common_show_notice("NTP服务器已保存", server);
+    if (prefix_stripped || chars_filtered) {
+        // 回写清洗后的文本，避免输入框继续显示带前缀或非法字符的旧串。
+        lv_textarea_set_text(g_ntp_textarea, server);
+        lv_textarea_set_cursor_pos(g_ntp_textarea, LV_TEXTAREA_CURSOR_LAST);
+    }
+    if (prefix_stripped) {
+        ui_common_show_notice("已自动去除协议前缀", server);
+    } else if (chars_filtered) {
+        ui_common_show_notice("已过滤非法字符", server);
+    } else {
+        ui_common_show_notice("NTP服务器已保存", server);
+    }
     refresh_network();
+}
+
+static void create_ntp_keyboard()
+{
+    if (g_ntp_textarea == nullptr) return;
+    // 键盘占内容区下部（y=174，高 200，内容区高 390），
+    // 输入框（y=62~110）与“立即对时/保存服务器”按钮（y=122~162）都在其上方，不会被遮挡。
+    if (!tap_text_keypad_create(
+            &g_ntp_keypad, g_content, 10, 174, 440, 200, g_ntp_textarea,
+            static_cast<uint8_t>(CLOCK_NTP_SERVER_MAX - 1U), "服务器名已达长度上限")) {
+        ESP_LOGW(TAG, "创建NTP输入键盘失败");
+        return;
+    }
+    // 键盘按键需要在按下时抢占手势通道，否则拖动会被识别成翻页/滚动。
+    for (uint8_t index = 0U; index < QUICK_INDEX_KEY_COUNT; ++index) {
+        lv_obj_add_event_cb(g_ntp_keypad.keyboard.buttons[index], control_capture_cb, LV_EVENT_ALL, nullptr);
+    }
 }
 
 static void create_network_page()
@@ -562,15 +811,7 @@ static void create_network_page()
     make_button(g_content, 20, 122, 200, 40, "立即对时", ntp_sync_cb);
     make_button(g_content, 240, 122, 200, 40, "保存服务器", ntp_server_save_cb);
 
-    g_ntp_keyboard = lv_keyboard_create(g_content);
-    if (g_ntp_keyboard != nullptr) {
-        lv_obj_set_pos(g_ntp_keyboard, 10, 174);
-        lv_obj_set_size(g_ntp_keyboard, 440, 210);
-        lv_obj_set_style_text_font(g_ntp_keyboard, lv_font_default(), LV_PART_ITEMS);
-        lv_keyboard_set_textarea(g_ntp_keyboard, g_ntp_textarea);
-        lv_keyboard_set_mode(g_ntp_keyboard, LV_KEYBOARD_MODE_TEXT_LOWER);
-        lv_obj_add_event_cb(g_ntp_keyboard, control_capture_cb, LV_EVENT_ALL, nullptr);
-    }
+    create_ntp_keyboard();
     refresh_network();
 }
 

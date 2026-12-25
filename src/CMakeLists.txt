@@ -125,6 +125,7 @@ idf_component_register(
         "ui/lyrics/lyrics_view.cpp"
         "ui/spectrum/spectrum_view.cpp"
         "ui/widgets/quick_index_keyboard.cpp"
+        "ui/widgets/tap_text_keypad.cpp"
         "ui/artwork/cover_surface_cache.cpp"
         "ui/artwork/now_playing_artwork.cpp"
         "ui/screens/player_home.cpp"

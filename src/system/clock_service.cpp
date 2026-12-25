@@ -19,8 +19,9 @@ namespace {
 
 static constexpr const char *kNvsNamespace = "clock_cfg";
 static constexpr const char *kDefaultNtpServer = "pool.ntp.org";
-static constexpr TickType_t kNtpTimeout = pdMS_TO_TICKS(20000);
+static constexpr TickType_t kNtpTimeout = pdMS_TO_TICKS(45000);
 
+// 旧版落盘结构：仅用于读取迁移，写入一律使用 V2。
 struct PersistedClockConfigV1 {
     uint8_t version = 1U;
     uint8_t wake_mode = 0U;
@@ -31,8 +32,22 @@ struct PersistedClockConfigV1 {
     char ntp_server[CLOCK_NTP_SERVER_MAX] = {};
 };
 
+// V2 在 V1 的基础上追加 auto_play（开机自动启播），并提升 version。
+struct PersistedClockConfigV2 {
+    uint8_t version = 2U;
+    uint8_t wake_mode = 0U;
+    uint8_t hour = 7U;
+    uint8_t minute = 0U;
+    uint8_t second = 0U;
+    uint8_t week_mask = CLOCK_WEEKDAY_MASK_MON_FRI;
+    uint8_t auto_play = 0U;
+    char ntp_server[CLOCK_NTP_SERVER_MAX] = {};
+};
+
 static bool g_ready = false;
 static ClockWakeSettings g_wake = {};
+// 本次开机是否由 RTC Alarm 唤醒且需要自动启播；消费一次后清零。
+static bool g_alarm_autoplay_pending = false;
 static char g_ntp_server[CLOCK_NTP_SERVER_MAX] = {};
 static ClockNtpState g_ntp_state = ClockNtpState::Idle;
 static esp_err_t g_ntp_last_error = ESP_OK;
@@ -101,12 +116,14 @@ static bool ntp_server_valid(const char *server)
 static esp_err_t save_config()
 {
     if (!g_ready) return ESP_ERR_INVALID_STATE;
-    PersistedClockConfigV1 stored = {};
+    // 统一以 V2 写盘；version 由结构默认值提供。
+    PersistedClockConfigV2 stored = {};
     stored.wake_mode = static_cast<uint8_t>(g_wake.mode);
     stored.hour = g_wake.hour;
     stored.minute = g_wake.minute;
     stored.second = g_wake.second;
     stored.week_mask = g_wake.week_mask;
+    stored.auto_play = g_wake.auto_play ? 1U : 0U;
     snprintf(stored.ntp_server, sizeof(stored.ntp_server), "%s", g_ntp_server);
 
     nvs_handle_t handle = 0;
@@ -130,11 +147,33 @@ static void load_config()
         return;
     }
 
-    PersistedClockConfigV1 stored = {};
-    size_t size = sizeof(stored);
-    ret = nvs_get_blob(handle, "config", &stored, &size);
+    // 缓冲区按 V2 大小准备；旧固件写入的 V1 blob 更短，用返回长度判定格式。
+    uint8_t raw[sizeof(PersistedClockConfigV2)] = {};
+    size_t size = sizeof(raw);
+    ret = nvs_get_blob(handle, "config", raw, &size);
     nvs_close(handle);
-    if (ret != ESP_OK || size != sizeof(stored) || stored.version != 1U) return;
+    if (ret != ESP_OK) return;
+
+    PersistedClockConfigV2 stored = {};
+    if (size == sizeof(PersistedClockConfigV2)) {
+        memcpy(&stored, raw, sizeof(stored));
+        if (stored.version != 2U) return;
+    } else if (size == sizeof(PersistedClockConfigV1)) {
+        PersistedClockConfigV1 legacy = {};
+        memcpy(&legacy, raw, sizeof(legacy));
+        if (legacy.version != 1U) return;
+        // V1 没有 auto_play 字段，按关闭迁移；其余字段原样继承。
+        stored.wake_mode = legacy.wake_mode;
+        stored.hour = legacy.hour;
+        stored.minute = legacy.minute;
+        stored.second = legacy.second;
+        stored.week_mask = legacy.week_mask;
+        memcpy(stored.ntp_server, legacy.ntp_server, sizeof(legacy.ntp_server));
+        ESP_LOGI(TAG, "时钟配置由V1迁移至V2：开机自动启播=关，下次保存时写入新格式");
+    } else {
+        ESP_LOGW(TAG, "时钟配置长度异常：%u字节，使用默认值", static_cast<unsigned>(size));
+        return;
+    }
 
     ClockWakeSettings loaded = {};
     loaded.mode = static_cast<ClockWakeMode>(stored.wake_mode);
@@ -142,6 +181,7 @@ static void load_config()
     loaded.minute = stored.minute;
     loaded.second = stored.second;
     loaded.week_mask = stored.week_mask;
+    loaded.auto_play = stored.auto_play != 0U;
     if (wake_settings_valid(loaded)) g_wake = loaded;
     stored.ntp_server[sizeof(stored.ntp_server) - 1U] = '\0';
     if (ntp_server_valid(stored.ntp_server)) {
@@ -205,8 +245,7 @@ static void start_ntp_if_requested()
     esp_sntp_setoperatingmode(ESP_SNTP_OPMODE_POLL);
     esp_sntp_setservername(0, g_ntp_server);
     esp_sntp_init();
-    g_ntp_running = true;
-    g_ntp_deadline = xTaskGetTickCount() + kNtpTimeout;
+    g_ntp_running = true;    g_ntp_deadline = xTaskGetTickCount() + kNtpTimeout;
     g_ntp_state = ClockNtpState::Syncing;
     g_ntp_last_error = ESP_OK;
     ESP_LOGI(TAG, "NTP对时开始：server=%s", g_ntp_server);
@@ -292,13 +331,19 @@ esp_err_t clock_service_init()
             const esp_err_t save_ret = save_config();
             ESP_LOGI(TAG, "单次定时开机已触发并自动关闭：save=%s", esp_err_to_name(save_ret));
         }
+        // 只有本次确实由 Alarm 唤醒才允许自动启播；标志保留到运行期消费一次。
+        g_alarm_autoplay_pending = alarm.flagged && g_wake.auto_play;
+        if (alarm.flagged) {
+            ESP_LOGI(TAG, "本次开机来自RTC定时唤醒：开机自动启播=%s",
+                g_alarm_autoplay_pending ? "待执行" : "未开启");
+        }
     } else {
         ESP_LOGW(TAG, "读取RTC唤醒证据失败：%s", esp_err_to_name(status_ret));
     }
 
-    ESP_LOGI(TAG, "时钟服务就绪：wake=%s %02u:%02u:%02u mask=0x%02X NTP=%s",
+    ESP_LOGI(TAG, "时钟服务就绪：wake=%s %02u:%02u:%02u mask=0x%02X auto_play=%u NTP=%s",
         clock_service_wake_mode_name(g_wake.mode), g_wake.hour, g_wake.minute, g_wake.second,
-        g_wake.week_mask, g_ntp_server);
+        g_wake.week_mask, g_wake.auto_play ? 1U : 0U, g_ntp_server);
     return status_ret == ESP_ERR_INVALID_STATE ? ESP_ERR_INVALID_STATE : ESP_OK;
 }
 
@@ -350,10 +395,17 @@ esp_err_t clock_service_set_wake_settings(const ClockWakeSettings &settings)
         g_wake = previous;
         return ret;
     }
-    ESP_LOGI(TAG, "定时开机设置已保存：mode=%s %02u:%02u:%02u mask=0x%02X",
+    ESP_LOGI(TAG, "定时开机设置已保存：mode=%s %02u:%02u:%02u mask=0x%02X auto_play=%u",
         clock_service_wake_mode_name(settings.mode), settings.hour, settings.minute,
-        settings.second, settings.week_mask);
+        settings.second, settings.week_mask, settings.auto_play ? 1U : 0U);
     return ESP_OK;
+}
+
+bool clock_service_consume_alarm_autoplay()
+{
+    if (!g_alarm_autoplay_pending) return false;
+    g_alarm_autoplay_pending = false;
+    return true;
 }
 
 esp_err_t clock_service_get_next_wake(Pcf85063DateTime *out_time)
