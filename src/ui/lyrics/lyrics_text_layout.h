@@ -30,6 +30,8 @@ struct LyricsMarquee {
     int32_t completed_px = 0, begin_px = 0, end_px = 0;
 };
 void lyrics_marquee_bind(LyricsMarquee &s, lv_obj_t *obj, uint32_t base_rgb, uint32_t accent_rgb);
+// 副轨语义会随显示模式变化（同一槽位可能是翻译或罗马音），颜色需要跟着重设。
+void lyrics_marquee_set_colors(LyricsMarquee &s, uint32_t base_rgb, uint32_t accent_rgb);
 void lyrics_marquee_set(LyricsMarquee &s, const LyricsWindowLine &line,
                         uint64_t position, uint64_t track_end);
 void lyrics_marquee_static(LyricsMarquee &s, const char *text);

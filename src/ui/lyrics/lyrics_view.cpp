@@ -54,6 +54,20 @@ static constexpr uint32_t LYRICS_TRANSITION_MS = 300U;
 // P1.5R.1.2：歌词平滑动画属于装饰层，触摸期间及松手后短窗口直接让路。
 static constexpr uint32_t LYRICS_INTERACTION_YIELD_MS = 120U;
 static constexpr uint32_t LYRICS_ACCENT_RGB = 0x74B5E3U;
+// 歌词配色分层：当前句最亮；已唱过的句子比即将到来的句子更暗，
+// 形成“过去浅 → 未来中 → 当前强”的阅读层级。
+static constexpr uint32_t LYRICS_COLOR_CURRENT_UNSUNG = 0xDCE5EFU;
+// 当前句已唱部分用高饱和亮青蓝，和未唱的近白拉开明显色差。
+static constexpr uint32_t LYRICS_COLOR_CURRENT_SUNG = 0x59C3FAU;
+static constexpr uint32_t LYRICS_COLOR_NEAR_PREV = 0x79828FU;
+static constexpr uint32_t LYRICS_COLOR_FAR_PREV = 0x51596AU;
+static constexpr uint32_t LYRICS_COLOR_NEAR_NEXT = 0x9BA6B4U;
+static constexpr uint32_t LYRICS_COLOR_FAR_NEXT = 0x6B7480U;
+// 同一句里的翻译与罗马音各用一色；未唱偏暗、已唱明显提亮，唱到哪一目了然。
+static constexpr uint32_t LYRICS_COLOR_TRANSLATION = 0x7E8C9CU;
+static constexpr uint32_t LYRICS_COLOR_TRANSLATION_SUNG = 0xCEE3F2U;
+static constexpr uint32_t LYRICS_COLOR_ROMANIZATION = 0x8A7A5CU;
+static constexpr uint32_t LYRICS_COLOR_ROMANIZATION_SUNG = 0xE4C88AU;
 
 // P1.4.3：歌词页只增加底部局部控制 Overlay，不做 460x460 全屏 alpha。
 // P1.5.3.2R.12：5 秒自动隐藏；默认只接受点击。控制行改为
@@ -401,13 +415,19 @@ static void lyrics_view_overlay_show()
         return;
     }
     if (!g_overlay_visible) {
-        // 半透明控制栏打开时先把歌词缓动收束到当前静态帧；控制栏显示期间
-        // 只更新控制栏自身，底层歌词不再滚动/换行。
+        // 控制栏是半透明叠层：打开时只收束进行中的缓动，歌词仍继续更新。
         lyrics_view_cancel_motion(true);
         g_overlay_visible = true;
         lyrics_view_set_volume_adjust_armed(false);
         lv_obj_remove_flag(g_control_overlay, LV_OBJ_FLAG_HIDDEN);
         lv_obj_move_foreground(g_control_overlay);
+        // 控制栏自带时间与操作，左下角切换和右下角时间暂时让位。
+        if (g_language_button != nullptr) {
+            lv_obj_add_flag(g_language_button, LV_OBJ_FLAG_HIDDEN);
+        }
+        if (g_time != nullptr) {
+            lv_obj_add_flag(g_time, LV_OBJ_FLAG_HIDDEN);
+        }
     }
     if (g_overlay_mode_button != nullptr) {
         lv_obj_invalidate(g_overlay_mode_button);
@@ -427,6 +447,13 @@ static void lyrics_view_overlay_hide()
         lv_timer_pause(g_overlay_timer);
     }
     lv_obj_add_flag(g_control_overlay, LV_OBJ_FLAG_HIDDEN);
+    // 控制栏收起后恢复左下角切换与右下角时间。
+    if (g_language_button != nullptr) {
+        lv_obj_remove_flag(g_language_button, LV_OBJ_FLAG_HIDDEN);
+    }
+    if (g_time != nullptr) {
+        lv_obj_remove_flag(g_time, LV_OBJ_FLAG_HIDDEN);
+    }
 }
 
 static void lyrics_view_overlay_timeout_cb(lv_timer_t *timer)
@@ -1095,13 +1122,20 @@ static void lyrics_view_apply_line_role(size_t slot, const LyricsLayout &layout,
 
     if (is_current) {
         lv_label_set_long_mode(line, LV_LABEL_LONG_CLIP);
-        lv_obj_set_style_text_color(line, lv_color_hex(LYRICS_ACCENT_RGB), 0);
+        lv_obj_set_style_text_color(line, lv_color_hex(LYRICS_COLOR_CURRENT_SUNG), 0);
         lv_obj_set_style_text_opa(line, LV_OPA_COVER, 0);
     } else {
         lv_label_set_long_mode(line, slot == 2U ? LV_LABEL_LONG_CLIP : LV_LABEL_LONG_DOT);
-        const bool near_center = slot == 1U || slot == 2U || slot == 3U;
-        lv_obj_set_style_text_color(
-            line, near_center ? lv_color_hex(0xAEB5BF) : lv_color_hex(0x6F7782), 0);
+        // 槽位固定：0/1 是已唱过的两句，3/4 是即将到来的两句；2 是空档期的当前句。
+        uint32_t color = LYRICS_COLOR_NEAR_NEXT;
+        switch (slot) {
+            case 0U: color = LYRICS_COLOR_FAR_PREV; break;
+            case 1U: color = LYRICS_COLOR_NEAR_PREV; break;
+            case 2U: color = LYRICS_COLOR_CURRENT_UNSUNG; break;
+            case 3U: color = LYRICS_COLOR_NEAR_NEXT; break;
+            default: color = LYRICS_COLOR_FAR_NEXT; break;
+        }
+        lv_obj_set_style_text_color(line, lv_color_hex(color), 0);
         lv_obj_set_style_text_opa(line, LV_OPA_COVER, 0);
     }
 }
@@ -1169,6 +1203,18 @@ static void lyrics_view_refresh_header(uint32_t track_index)
     lv_label_set_text(g_artist, view.artist != nullptr ? view.artist : "");
 }
 
+// 副轨槽位语义随模式变化：罗马音单独显示时第一行副轨是罗马音而不是翻译。
+static void lyrics_view_apply_aux_colors(LyricsDisplayMode mode)
+{
+    const bool first_is_roman = mode == LyricsDisplayMode::OriginalRomanization ||
+        mode == LyricsDisplayMode::Romanization;
+    lyrics_marquee_set_colors(g_aux_marquees[0],
+        first_is_roman ? LYRICS_COLOR_ROMANIZATION : LYRICS_COLOR_TRANSLATION,
+        first_is_roman ? LYRICS_COLOR_ROMANIZATION_SUNG : LYRICS_COLOR_TRANSLATION_SUNG);
+    lyrics_marquee_set_colors(g_aux_marquees[1],
+        LYRICS_COLOR_ROMANIZATION, LYRICS_COLOR_ROMANIZATION_SUNG);
+}
+
 static void lyrics_view_apply_ready_window(const LyricsWindowSnapshot &window, bool animate_forward,
                                            const LyricsWindowExtras *extras = nullptr)
 {
@@ -1200,6 +1246,7 @@ static void lyrics_view_apply_ready_window(const LyricsWindowSnapshot &window, b
             lv_obj_add_flag(g_aux_lines[i],LV_OBJ_FLAG_HIDDEN);
         }
     }
+    lyrics_view_apply_aux_colors(window.effective_mode);
     g_rest_layout = new_layout;
     g_have_layout = true;
 
@@ -1522,9 +1569,7 @@ static void lyrics_view_timer_cb(lv_timer_t *timer)
                 g_overlay_volume, "%u%%", static_cast<unsigned>(audio.volume_percent));
         }
         lyrics_view_overlay_progress_sync(audio, position_ms);
-
-        // 控制栏是半透明层：它自己的进度/音量仍需要更新，但底层歌词保持静止。
-        return;
+        // 控制栏只是半透明叠层：歌词继续跟随播放推进，不再冻结。
     }
 
     LyricsWindowSnapshot window = {};
@@ -1618,10 +1663,11 @@ void lyrics_view_create(lv_obj_t *screen)
         lv_obj_set_pos(g_lines[i], LYRICS_LINE_X, 112 + static_cast<int32_t>(i) * 48);
     }
 
-    lyrics_marquee_bind(g_primary_marquee,g_lines[2],0xAEB5BF,LYRICS_ACCENT_RGB);
+    lyrics_marquee_bind(g_primary_marquee,g_lines[2],LYRICS_COLOR_CURRENT_UNSUNG,LYRICS_COLOR_CURRENT_SUNG);
     for (size_t i = 0U; i < 2U; ++i) {
-        g_aux_lines[i] = lyrics_view_create_label(g_root,"",lv_color_hex(0xAEB5BF),LYRICS_LINE_W,kAuxLineHeight);
-        lyrics_marquee_bind(g_aux_marquees[i],g_aux_lines[i],0x737D8B,0xAEB5BF);
+        g_aux_lines[i] = lyrics_view_create_label(g_root,"",lv_color_hex(LYRICS_COLOR_TRANSLATION),LYRICS_LINE_W,kAuxLineHeight);
+        lyrics_marquee_bind(g_aux_marquees[i],g_aux_lines[i],
+            LYRICS_COLOR_TRANSLATION,LYRICS_COLOR_TRANSLATION_SUNG);
         if (g_aux_lines[i]) lv_obj_add_flag(g_aux_lines[i],LV_OBJ_FLAG_HIDDEN);
     }
     g_language_button = lv_button_create(g_root);

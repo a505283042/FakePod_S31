@@ -443,6 +443,14 @@ void lyrics_marquee_bind(LyricsMarquee &s, lv_obj_t *obj, uint32_t base_rgb, uin
     }, LV_EVENT_DELETE, &s);
 }
 
+void lyrics_marquee_set_colors(LyricsMarquee &s, uint32_t base_rgb, uint32_t accent_rgb)
+{
+    if (s.base_rgb == base_rgb && s.accent_rgb == accent_rgb) return;
+    s.base_rgb = base_rgb;
+    s.accent_rgb = accent_rgb;
+    if (s.obj) lv_obj_invalidate(s.obj);
+}
+
 void lyrics_marquee_set(LyricsMarquee &s, const LyricsWindowLine &line,
                         uint64_t position, uint64_t track_end)
 {

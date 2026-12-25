@@ -1187,8 +1187,32 @@ static const LyricsLineRow *lyrics_role_row(const LyricsDocument &doc, uint32_t 
     }
     // Single-line / ambiguous groups keep original file order. Never assign an
     // uncertain second line to a semantic role.
-    if (role == LyricsRole::Original) return &doc.lines[first];
-    return nullptr;
+    if (role != LyricsRole::Original) return nullptr;
+    if (count <= 1U) return &doc.lines[first];
+    // 部分时间组少了一条（如缺翻译）时无法按 layout 下标映射，而三行导出文件的
+    // 组内顺序是“罗马音 / 原文 / 翻译”，直接取首行会把引子行显示成罗马音。
+    // 这里按字符构成判断：原文多为中日文，罗马音几乎全 ASCII，取非 ASCII 比例
+    // 最高的最早一行；两者都是中日文时也会优先靠前的原文。
+    const LyricsLineRow *best = &doc.lines[first];
+    int32_t best_score = -1;
+    for (uint32_t i = 0; i < count; ++i) {
+        const char *text = "";
+        if (doc.text_pool && doc.lines[first+i].text_off < doc.text_pool_size)
+            text = doc.text_pool + doc.lines[first+i].text_off;
+        int32_t total = 0;
+        int32_t wide = 0;
+        for (const unsigned char *p = reinterpret_cast<const unsigned char *>(text); *p; ++p) {
+            if ((*p & 0xC0U) == 0x80U) continue;
+            ++total;
+            if (*p >= 0x80U) ++wide;
+        }
+        const int32_t score = total > 0 ? wide * 1000 / total : 0;
+        if (score > best_score) {
+            best_score = score;
+            best = &doc.lines[first+i];
+        }
+    }
+    return best;
 }
 
 static const LyricsLineRow &lyrics_alternate_row(const LyricsDocument &doc, uint32_t group,
