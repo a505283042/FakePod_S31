@@ -878,14 +878,21 @@ esp_err_t cs43131_power_down_headphone_playback()
     if (!pdn_done) {
         uint8_t verify_power = 0;
         esp_err_t verify_ret = cs43131_read_reg(REG_POWER_DOWN, &verify_power);
-        if (verify_ret == ESP_OK) {
-            ESP_LOGE(TAG, "等待耳放 PDN_DONE 超时：等待=%dms，最后INT_STATUS1=0x%02X，POWER_DOWN=0x%02X",
-                HP_PDN_DONE_WAIT_MS, last_status, verify_power);
+        if (verify_ret == ESP_OK && (verify_power & 0x10U) != 0U) {
+            // 部分芯片在耳放已经完成掉电时不置 PDN_DONE sticky；寄存器状态是最终判据，
+            // 不能让缺失的中断标志阻断切歌/Seek 的后续 ASP 与 I2S 重建。
+            ESP_LOGW(TAG, "PDN_DONE 标志超时，但 POWER_DOWN=0x%02X 已确认耳放掉电；继续关闭后续音频链路",
+                verify_power);
         } else {
-            ESP_LOGE(TAG, "等待耳放 PDN_DONE 超时：等待=%dms，最后INT_STATUS1=0x%02X",
-                HP_PDN_DONE_WAIT_MS, last_status);
+            if (verify_ret == ESP_OK) {
+                ESP_LOGE(TAG, "等待耳放 PDN_DONE 超时：等待=%dms，最后INT_STATUS1=0x%02X，POWER_DOWN=0x%02X",
+                    HP_PDN_DONE_WAIT_MS, last_status, verify_power);
+            } else {
+                ESP_LOGE(TAG, "等待耳放 PDN_DONE 超时：等待=%dms，最后INT_STATUS1=0x%02X",
+                    HP_PDN_DONE_WAIT_MS, last_status);
+            }
+            return verify_ret != ESP_OK ? verify_ret : ESP_ERR_TIMEOUT;
         }
-        return ESP_ERR_TIMEOUT;
     }
 
     power |= 0x40;

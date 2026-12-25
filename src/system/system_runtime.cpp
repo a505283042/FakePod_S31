@@ -9,6 +9,7 @@
 #include "settings_app.h"
 #include "ebook_app.h"
 #include "visual_music_app.h"
+#include "mic_spectrum_app.h"
 #include "video_app.h"
 #include "picture_app.h"
 #include "sdcard.h"
@@ -207,6 +208,13 @@ void system_runtime_update()
     if (visual_music_ret != ESP_OK) {
         ESP_LOGW(TAG, "电子音流 APP 注册失败：%s；Launcher仍保持选择但不会进入",
             esp_err_to_name(visual_music_ret));
+    }
+    const esp_err_t mic_ret = app_ret == ESP_OK
+        ? mic_spectrum_app_register()
+        : ESP_ERR_INVALID_STATE;
+    if (mic_ret != ESP_OK) {
+        ESP_LOGW(TAG, "麦克风测试 APP 注册失败：%s；Launcher仍保持选择但不会进入",
+            esp_err_to_name(mic_ret));
     }
     const esp_err_t video_ret = app_ret == ESP_OK
         ? video_app_register()
