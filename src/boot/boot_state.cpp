@@ -597,7 +597,6 @@ static void boot_state_update()
         case BootState::InitRtc:
         {
             const esp_err_t rtc_ret = pcf85063_init();
-            // 必须先记录 AF/AIE，再清中断；不能在驱动初始化时提前丢掉唤醒证据。
             const esp_err_t clock_ret = clock_service_init();
             if (rtc_ret != ESP_OK || clock_ret != ESP_OK) {
                 const esp_err_t issue_ret = rtc_ret != ESP_OK ? rtc_ret : clock_ret;
@@ -605,7 +604,7 @@ static void boot_state_update()
                     BootFailureLevel::Optional,
                     BootIssue::RtcUnavailable,
                     issue_ret,
-                    "PCF85063 不可用，时钟与定时开机功能降级"
+                    "PCF85063 不可用，时钟功能降级"
                 );
             }
 

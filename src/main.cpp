@@ -4,7 +4,6 @@
 #include "esp_log.h"
 
 #include "boot_state.h"
-#include "sleep_service.h"
 #include "system_loop.h"
 
 namespace
@@ -44,10 +43,6 @@ extern "C" void app_main(void)
 
     // 临时诊断：关闭全部 ESP-IDF 日志，测试界面切换爆音是否与日志开销有关。
     // esp_log_level_set("*", ESP_LOG_NONE);
-
-    // 低功耗睡眠关机后，SoC 内部 RTC 定时器会分段唤醒校对 PCF85063 时间；
-    // 未到闹钟时间就在这里直接重新入睡（不返回），避免进入完整开机流程。
-    (void)sleep_service_handle_deep_sleep_resume();
 
     // 初始化启动状态机
     boot_state_init();

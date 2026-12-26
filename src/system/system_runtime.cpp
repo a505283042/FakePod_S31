@@ -512,14 +512,4 @@ void system_runtime_update()
         storage_services_available && artwork_ret == ESP_OK ? esp_err_to_name(surface_ret) : "SKIPPED",
         storage_services_available ? esp_err_to_name(lyrics_ret) : "SKIPPED"
     );
-
-    // RTC 定时开机 + 「开机自动启播」：只在本次开机确实由闹钟唤醒时播放一次。
-    // 消费即清零，失败只告警，不影响其余后台服务与正常运行。
-    if (clock_service_consume_alarm_autoplay()) {
-        if (player_control_play_current()) {
-            ESP_LOGI(TAG, "定时开机自动启播：已开始播放当前曲目");
-        } else {
-            ESP_LOGW(TAG, "定时开机自动启播失败：Player 未就绪或无可用曲目；继续正常启动");
-        }
-    }
 }

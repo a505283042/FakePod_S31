@@ -45,7 +45,6 @@ static constexpr uint32_t kSecondOptionCount = 60U;
 enum class ClockPage : uint8_t {
     Home = 0,
     Manual,
-    Wake,
     Network,
 };
 
@@ -60,14 +59,8 @@ static ClockPage g_page = ClockPage::Home;
 static lv_obj_t *g_time_label = nullptr;
 static lv_obj_t *g_date_label = nullptr;
 static lv_obj_t *g_weekday_label = nullptr;
-static lv_obj_t *g_wake_preview_label = nullptr;
 
 static lv_obj_t *g_manual_rollers[6] = {};
-static lv_obj_t *g_wake_time_rollers[3] = {};
-static lv_obj_t *g_wake_mode_buttons[4] = {};
-static lv_obj_t *g_weekday_buttons[7] = {};
-static lv_obj_t *g_wake_autoplay_switch = nullptr;
-static ClockWakeSettings g_wake_edit = {};
 
 static lv_obj_t *g_wifi_label = nullptr;
 static lv_obj_t *g_ntp_state_label = nullptr;
@@ -285,12 +278,7 @@ static void clear_page_refs()
     g_time_label = nullptr;
     g_date_label = nullptr;
     g_weekday_label = nullptr;
-    g_wake_preview_label = nullptr;
     for (auto &roller : g_manual_rollers) roller = nullptr;
-    for (auto &roller : g_wake_time_rollers) roller = nullptr;
-    for (auto &button : g_wake_mode_buttons) button = nullptr;
-    for (auto &button : g_weekday_buttons) button = nullptr;
-    g_wake_autoplay_switch = nullptr;
     g_wifi_label = nullptr;
     g_ntp_state_label = nullptr;
     g_ntp_textarea = nullptr;
@@ -319,24 +307,6 @@ static void refresh_home()
         lv_label_set_text(g_date_label, "RTC 时间无效");
         lv_label_set_text(g_weekday_label, ret == ESP_OK ? "请手动校时" : esp_err_to_name(ret));
     }
-
-    ClockWakeSettings settings = {};
-    clock_service_get_wake_settings(&settings);
-    if (settings.mode == ClockWakeMode::Disabled) {
-        lv_label_set_text(g_wake_preview_label, "下次唤醒：已关闭");
-        return;
-    }
-
-    Pcf85063DateTime next = {};
-    const esp_err_t next_ret = clock_service_get_next_wake(&next);
-    if (next_ret == ESP_OK) {
-        snprintf(text, sizeof(text), "下次唤醒\n%04u-%02u-%02u %02u:%02u:%02u %s",
-            next.year, next.month, next.day, next.hour, next.minute, next.second,
-            clock_service_weekday_name(next.weekday));
-    } else {
-        snprintf(text, sizeof(text), "下次唤醒：%s", esp_err_to_name(next_ret));
-    }
-    lv_label_set_text(g_wake_preview_label, text);
 }
 
 static void home_button_cb(lv_event_t *event)
@@ -359,17 +329,10 @@ static void create_home_page()
     if (g_date_label != nullptr) lv_obj_align(g_date_label, LV_ALIGN_TOP_MID, 0, 84);
     g_weekday_label = make_label(g_content, "星期-", kSecondaryTextRgb);
     if (g_weekday_label != nullptr) lv_obj_align(g_weekday_label, LV_ALIGN_TOP_MID, 0, 120);
-    g_wake_preview_label = make_label(g_content, "下次唤醒：--", 0x6FCFE1);
-    if (g_wake_preview_label != nullptr) {
-        lv_obj_set_width(g_wake_preview_label, 420);
-        lv_obj_align(g_wake_preview_label, LV_ALIGN_TOP_MID, 0, 158);
-    }
 
-    make_button(g_content, 70, 240, 320, 42, "手动校时", home_button_cb,
+    make_button(g_content, 70, 232, 320, 42, "手动校时", home_button_cb,
         reinterpret_cast<void *>(static_cast<intptr_t>(ClockPage::Manual)));
-    make_button(g_content, 70, 294, 320, 42, "定时开机", home_button_cb,
-        reinterpret_cast<void *>(static_cast<intptr_t>(ClockPage::Wake)));
-    make_button(g_content, 70, 348, 320, 42, "网络对时", home_button_cb,
+    make_button(g_content, 70, 300, 320, 42, "网络对时", home_button_cb,
         reinterpret_cast<void *>(static_cast<intptr_t>(ClockPage::Network)));
     refresh_home();
 }
@@ -481,144 +444,6 @@ static void create_manual_page()
     }
     refresh_day_options();
     make_button(g_content, 120, 344, 220, 40, "保存并校时", manual_save_cb);
-}
-
-static void update_wake_controls()
-{
-    const uint8_t mode = static_cast<uint8_t>(g_wake_edit.mode);
-    for (uint8_t i = 0U; i < 4U; ++i) {
-        lv_obj_t *button = g_wake_mode_buttons[i];
-        if (button == nullptr) continue;
-        if (i == mode) lv_obj_add_state(button, LV_STATE_CHECKED);
-        else lv_obj_clear_state(button, LV_STATE_CHECKED);
-    }
-    for (uint8_t i = 0U; i < 7U; ++i) {
-        lv_obj_t *button = g_weekday_buttons[i];
-        if (button == nullptr) continue;
-        if ((g_wake_edit.week_mask & (1U << i)) != 0U) lv_obj_add_state(button, LV_STATE_CHECKED);
-        else lv_obj_clear_state(button, LV_STATE_CHECKED);
-        if (g_wake_edit.mode == ClockWakeMode::Custom) lv_obj_clear_state(button, LV_STATE_DISABLED);
-        else lv_obj_add_state(button, LV_STATE_DISABLED);
-    }
-}
-
-static void wake_mode_cb(lv_event_t *event)
-{
-    if (!click_is_valid(event)) return;
-    const intptr_t mode = reinterpret_cast<intptr_t>(lv_event_get_user_data(event));
-    if (mode < 0 || mode > static_cast<intptr_t>(ClockWakeMode::Custom)) return;
-    g_wake_edit.mode = static_cast<ClockWakeMode>(mode);
-    update_wake_controls();
-}
-
-static void weekday_cb(lv_event_t *event)
-{
-    if (!click_is_valid(event) || g_wake_edit.mode != ClockWakeMode::Custom) return;
-    const intptr_t weekday = reinterpret_cast<intptr_t>(lv_event_get_user_data(event));
-    if (weekday < 0 || weekday >= 7) return;
-    g_wake_edit.week_mask ^= static_cast<uint8_t>(1U << weekday);
-    update_wake_controls();
-}
-
-static void wake_autoplay_cb(lv_event_t *event)
-{
-    if (event == nullptr || lv_event_get_code(event) != LV_EVENT_VALUE_CHANGED) return;
-    if (g_wake_autoplay_switch == nullptr) return;
-    g_wake_edit.auto_play = lv_obj_has_state(g_wake_autoplay_switch, LV_STATE_CHECKED);
-}
-
-static void wake_save_cb(lv_event_t *event)
-{
-    if (!click_is_valid(event)) return;
-    for (const lv_obj_t *roller : g_wake_time_rollers) {
-        if (roller == nullptr) return;
-    }
-    if (g_wake_edit.mode == ClockWakeMode::Custom && g_wake_edit.week_mask == 0U) {
-        ui_common_show_notice("无法保存", "自定义模式至少选择一天");
-        return;
-    }
-
-    // 无限循环模式下仍按选项数取模，避免越界索引被当成时间值。
-    g_wake_edit.hour = static_cast<uint8_t>(
-        roller_selected_mod(g_wake_time_rollers[0], kHourOptionCount));
-    g_wake_edit.minute = static_cast<uint8_t>(
-        roller_selected_mod(g_wake_time_rollers[1], kMinuteOptionCount));
-    g_wake_edit.second = static_cast<uint8_t>(
-        roller_selected_mod(g_wake_time_rollers[2], kSecondOptionCount));
-    if (g_wake_autoplay_switch != nullptr) {
-        g_wake_edit.auto_play = lv_obj_has_state(g_wake_autoplay_switch, LV_STATE_CHECKED);
-    }
-    const esp_err_t ret = clock_service_set_wake_settings(g_wake_edit);
-    if (ret != ESP_OK) {
-        ui_common_show_notice("定时设置保存失败", esp_err_to_name(ret));
-        return;
-    }
-    char detail[96] = {};
-    snprintf(detail, sizeof(detail), "%s  %02u:%02u:%02u  开机播放:%s",
-        clock_service_wake_mode_name(g_wake_edit.mode),
-        g_wake_edit.hour, g_wake_edit.minute, g_wake_edit.second,
-        g_wake_edit.auto_play ? "开" : "关");
-    ui_common_show_notice("定时开机已保存", detail);
-}
-
-static void create_wake_page()
-{
-    ensure_number_options();
-    clock_service_get_wake_settings(&g_wake_edit);
-    static constexpr const char *mode_names[4] = {"关闭", "单次", "工作日", "自定义"};
-    for (uint8_t i = 0U; i < 4U; ++i) {
-        g_wake_mode_buttons[i] = make_button(g_content, 15 + i * 110, 4, 100, 44,
-            mode_names[i], wake_mode_cb, reinterpret_cast<void *>(static_cast<intptr_t>(i)));
-    }
-
-    const int32_t xs[3] = {20, 168, 316};
-    static constexpr const char *time_names[3] = {"时", "分", "秒"};
-    const char *options[3] = {g_hour_options, g_minute_options, g_second_options};
-    const uint32_t selected[3] = {
-        static_cast<uint32_t>(g_wake_edit.hour) % kHourOptionCount,
-        static_cast<uint32_t>(g_wake_edit.minute) % kMinuteOptionCount,
-        static_cast<uint32_t>(g_wake_edit.second) % kSecondOptionCount};
-    for (uint8_t i = 0U; i < 3U; ++i) {
-        lv_obj_t *label = make_label(g_content, time_names[i], kSecondaryTextRgb);
-        if (label != nullptr) {
-            lv_obj_set_width(label, 124);
-            lv_obj_set_pos(label, xs[i], 68);
-        }
-        g_wake_time_rollers[i] = make_roller(g_content, options[i], selected[i], xs[i], 96, 124, 116);
-    }
-
-    lv_obj_t *week_hint = make_label(g_content, "自定义星期（可多选）", kSecondaryTextRgb);
-    if (week_hint != nullptr) lv_obj_align(week_hint, LV_ALIGN_TOP_MID, 0, 222);
-    static constexpr const char *week_names[7] = {"日", "一", "二", "三", "四", "五", "六"};
-    for (uint8_t i = 0U; i < 7U; ++i) {
-        g_weekday_buttons[i] = make_button(g_content, 18 + i * 62, 252, 54, 42,
-            week_names[i], weekday_cb, reinterpret_cast<void *>(static_cast<intptr_t>(i)));
-    }
-
-    // 开机自动启播与保存放同一行：左侧文字与开关，右侧保存按钮。
-    lv_obj_t *autoplay_label = make_label(g_content, "开机播放", kSecondaryTextRgb, LV_TEXT_ALIGN_LEFT);
-    if (autoplay_label != nullptr) {
-        lv_obj_set_width(autoplay_label, 104);
-        lv_obj_set_pos(autoplay_label, 14, 322);
-    }
-    g_wake_autoplay_switch = lv_switch_create(g_content);
-    if (g_wake_autoplay_switch != nullptr) {
-        lv_obj_set_pos(g_wake_autoplay_switch, 146, 316);
-        lv_obj_set_size(g_wake_autoplay_switch, 74, 38);
-        lv_obj_set_style_radius(g_wake_autoplay_switch, 19, 0);
-        lv_obj_set_style_border_width(g_wake_autoplay_switch, 1, 0);
-        lv_obj_set_style_border_color(g_wake_autoplay_switch, lv_color_hex(0x2B405F), 0);
-        lv_obj_set_style_bg_color(g_wake_autoplay_switch, lv_color_hex(kButtonRgb), 0);
-        lv_obj_set_style_bg_opa(g_wake_autoplay_switch, LV_OPA_COVER, 0);
-        lv_obj_set_style_bg_color(g_wake_autoplay_switch, lv_color_hex(0x16768A), LV_STATE_CHECKED);
-        lv_obj_set_style_bg_color(g_wake_autoplay_switch, lv_color_hex(0x57D9E8), LV_PART_KNOB);
-        if (g_wake_edit.auto_play) lv_obj_add_state(g_wake_autoplay_switch, LV_STATE_CHECKED);
-        lv_obj_add_event_cb(g_wake_autoplay_switch, control_capture_cb, LV_EVENT_ALL, nullptr);
-        lv_obj_add_event_cb(g_wake_autoplay_switch, wake_autoplay_cb, LV_EVENT_VALUE_CHANGED, nullptr);
-    }
-
-    make_button(g_content, 232, 314, 208, 44, "保存设置", wake_save_cb);
-    update_wake_controls();
 }
 
 static void refresh_network()
@@ -819,7 +644,6 @@ static const char *page_title(ClockPage page)
 {
     switch (page) {
         case ClockPage::Manual: return "手动校时";
-        case ClockPage::Wake: return "定时开机";
         case ClockPage::Network: return "网络对时";
         case ClockPage::Home:
         default: return "时钟";
@@ -836,7 +660,6 @@ static void show_page(ClockPage page)
 
     switch (page) {
         case ClockPage::Manual: create_manual_page(); break;
-        case ClockPage::Wake: create_wake_page(); break;
         case ClockPage::Network: create_network_page(); break;
         case ClockPage::Home:
         default: create_home_page(); break;
@@ -1016,7 +839,6 @@ static void clock_destroy()
     g_content = nullptr;
     clear_page_refs();
     g_page = ClockPage::Home;
-    g_wake_edit = {};
 }
 
 } // namespace
