@@ -35,6 +35,8 @@ esp_err_t pcf85063_set_datetime(const Pcf85063DateTime *time);
 
 // 按秒/分/时/日精确设置 Alarm，星期字段禁用；写入后回读寄存器与 AIE 验证。
 esp_err_t pcf85063_set_alarm(const Pcf85063DateTime *time);
+// 读取已武装的 Alarm 目标（秒/分/时/日）；星期字段恒为禁用，年月由调用方补齐。
+esp_err_t pcf85063_get_alarm_time(Pcf85063DateTime *out_time);
 // 关闭 Alarm 中断并清除 AF，释放与 AXP2101 共用的 IRQ 线。
 esp_err_t pcf85063_disable_alarm();
 esp_err_t pcf85063_get_alarm_status(Pcf85063AlarmStatus *out_status);

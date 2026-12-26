@@ -7,10 +7,12 @@
 #include <time.h>
 
 #include "esp_log.h"
+#include "esp_sleep.h"
 #include "esp_sntp.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "nvs.h"
+#include "sleep_service.h"
 #include "wifi_service.h"
 
 static const char *TAG = "时钟服务";
@@ -89,6 +91,14 @@ static int64_t datetime_seconds(const Pcf85063DateTime &time)
 {
     return days_from_civil(time.year, time.month, time.day) * 86400LL +
         time.hour * 3600LL + time.minute * 60LL + time.second;
+}
+
+static uint8_t days_in_month(uint16_t year, uint8_t month)
+{
+    static constexpr uint8_t days[] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+    if (month == 0U || month > 12U) return 0U;
+    if (month == 2U && ((year % 4U) == 0U)) return 29U;
+    return days[month - 1U];
 }
 
 static bool wake_settings_valid(const ClockWakeSettings &settings)
@@ -319,26 +329,33 @@ esp_err_t clock_service_init()
 
     Pcf85063AlarmStatus alarm = {};
     const esp_err_t status_ret = pcf85063_get_alarm_status(&alarm);
+    // 低功耗睡眠关机后由 SoC 内部 RTC 定时器唤醒（本板没有 PCF85063 INT 到主控），
+    // 该证据在 main 早期由睡眠服务判定；PCF85063 的 AF 仍作为首要依据。
+    const bool timer_alarm = sleep_service_take_timer_wake_evidence();
+    const bool alarm_woke = alarm.flagged || timer_alarm;
     if (status_ret == ESP_OK) {
-        ESP_LOGW(TAG, "RTC唤醒证据：CONTROL2=0x%02X AIE=%u AF=%u",
-            alarm.control2, alarm.enabled ? 1U : 0U, alarm.flagged ? 1U : 0U);
+        ESP_LOGW(TAG, "RTC唤醒证据：CONTROL2=0x%02X AIE=%u AF=%u 定时器唤醒=%u",
+            alarm.control2, alarm.enabled ? 1U : 0U, alarm.flagged ? 1U : 0U,
+            timer_alarm ? 1U : 0U);
         const esp_err_t clear_ret = pcf85063_disable_alarm();
         if (clear_ret != ESP_OK) {
             ESP_LOGW(TAG, "清除RTC唤醒中断失败：%s", esp_err_to_name(clear_ret));
         }
-        if (alarm.flagged && g_wake.mode == ClockWakeMode::Once) {
+        if (alarm_woke && g_wake.mode == ClockWakeMode::Once) {
             g_wake.mode = ClockWakeMode::Disabled;
             const esp_err_t save_ret = save_config();
             ESP_LOGI(TAG, "单次定时开机已触发并自动关闭：save=%s", esp_err_to_name(save_ret));
         }
-        // 只有本次确实由 Alarm 唤醒才允许自动启播；标志保留到运行期消费一次。
-        g_alarm_autoplay_pending = alarm.flagged && g_wake.auto_play;
-        if (alarm.flagged) {
-            ESP_LOGI(TAG, "本次开机来自RTC定时唤醒：开机自动启播=%s",
+        // 只有本次确实由定时唤醒才允许自动启播；标志保留到运行期消费一次。
+        g_alarm_autoplay_pending = alarm_woke && g_wake.auto_play;
+        if (alarm_woke) {
+            ESP_LOGI(TAG, "本次开机来自定时唤醒（AF=%u 定时器=%u）：开机自动启播=%s",
+                alarm.flagged ? 1U : 0U, timer_alarm ? 1U : 0U,
                 g_alarm_autoplay_pending ? "待执行" : "未开启");
         }
     } else {
         ESP_LOGW(TAG, "读取RTC唤醒证据失败：%s", esp_err_to_name(status_ret));
+        g_alarm_autoplay_pending = timer_alarm && g_wake.auto_play;
     }
 
     ESP_LOGI(TAG, "时钟服务就绪：wake=%s %02u:%02u:%02u mask=0x%02X auto_play=%u NTP=%s",
@@ -350,6 +367,11 @@ esp_err_t clock_service_init()
 esp_err_t clock_service_get_datetime(Pcf85063DateTime *out_time, bool *out_valid)
 {
     return pcf85063_get_datetime(out_time, out_valid);
+}
+
+int64_t clock_service_seconds_from_datetime(const Pcf85063DateTime &time)
+{
+    return datetime_seconds(time);
 }
 
 esp_err_t clock_service_set_datetime(const Pcf85063DateTime *time)
@@ -417,6 +439,52 @@ esp_err_t clock_service_get_next_wake(Pcf85063DateTime *out_time)
     if (ret != ESP_OK) return ret;
     if (!valid) return ESP_ERR_INVALID_STATE;
     return compute_next_wake(g_wake, now, out_time);
+}
+
+esp_err_t clock_service_get_armed_alarm_target(Pcf85063DateTime *out_target, int64_t *out_epoch)
+{
+    if (out_target == nullptr || out_epoch == nullptr) return ESP_ERR_INVALID_ARG;
+
+    Pcf85063DateTime alarm = {};
+    esp_err_t ret = pcf85063_get_alarm_time(&alarm);
+    if (ret != ESP_OK) return ret;
+
+    Pcf85063DateTime now = {};
+    bool valid = false;
+    ret = pcf85063_get_datetime(&now, &valid);
+    if (ret != ESP_OK) return ret;
+    if (!valid) return ESP_ERR_INVALID_STATE;
+    if (alarm.day < 1U || alarm.hour > 23U || alarm.minute > 59U || alarm.second > 59U) {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    // 同月日期已过则顺延一个月（跨年由月份归一化处理）。
+    const int64_t now_seconds = datetime_seconds(now);
+    for (int step = 0; step <= 1; ++step) {
+        int year = static_cast<int>(now.year);
+        int month = static_cast<int>(now.month) + step;
+        if (month > 12) {
+            month -= 12;
+            ++year;
+        }
+        const uint8_t month_days = days_in_month(static_cast<uint16_t>(year), static_cast<uint8_t>(month));
+        if (alarm.day > month_days) continue;
+
+        Pcf85063DateTime candidate = now;
+        candidate.year = static_cast<uint16_t>(year);
+        candidate.month = static_cast<uint8_t>(month);
+        candidate.day = alarm.day;
+        candidate.hour = alarm.hour;
+        candidate.minute = alarm.minute;
+        candidate.second = alarm.second;
+        const int64_t seconds = datetime_seconds(candidate);
+        if (seconds > now_seconds) {
+            *out_target = candidate;
+            *out_epoch = seconds;
+            return ESP_OK;
+        }
+    }
+    return ESP_ERR_NOT_FOUND;
 }
 
 esp_err_t clock_service_prepare_power_off()

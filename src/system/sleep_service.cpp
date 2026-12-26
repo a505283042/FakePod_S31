@@ -2,11 +2,17 @@
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "driver/gpio.h"
 #include "esp_log.h"
 #include "esp_lvgl_port.h"
+#include "esp_sleep.h"
+#include "esp_system.h"
 
 #include "axp2101.h"
+#include "board_pins.h"
 #include "clock_service.h"
+#include "i2c_bus.h"
+#include "pcf85063.h"
 #include "device_settings.h"
 #include "persistent_state.h"
 #include "audio_service.h"
@@ -29,12 +35,79 @@ static constexpr uint32_t SHUTDOWN_ANIMATION_MIN_MS = 1500U;
 // 该窗口内必须保持 RTC Alarm 武装，否则定时开机永远不会唤醒设备。
 static constexpr uint32_t POWER_OFF_CONFIRM_MS = 3000U;
 
+// ============================================================
+// 低功耗睡眠关机（已设置定时开机时使用）
+// 本板 PCF85063 的 INT 没有接到主控，闹钟唤醒只能依赖 SoC 内部 RTC 定时器。
+// 该定时器来自 RC 慢时钟，长时间睡眠会累积温漂，所以分段入睡：
+// 每段最多 LOW_POWER_SLEEP_CHUNK_S 秒，醒来用 PCF85063 的 Alarm 寄存器
+// 还原目标时间并核对剩余秒数，未到点继续睡；到点（AF 置位或已过目标时间）
+// 才让开机流程继续。
+// 注意：本 SoC 深睡唤醒的复位原因不匹配 IDF 的 RTC 段重载判据，
+// .rtc.data 会被 bootloader 重新加载，因此这里不保存任何 RTC 内存状态，
+// 目标时间完全来自 PCF85063（PMIC 保持供电，RTC 不会掉时）。
+// ============================================================
+static constexpr int64_t  LOW_POWER_SLEEP_CHUNK_S = 300;        // 单段最长睡眠
+static constexpr uint64_t LOW_POWER_WAKE_MARGIN_US = 300000ULL; // 定时器提前醒来的保护余量
+
+// 本次开机是否由低功耗睡眠的定时器唤醒且已到闹钟时间（clock_service 消费一次）
+static bool g_timer_wake_evidence = false;
+
 // 运行时档位（不存 NVS）：关机 / 复位后 RAM 丢失，定时自动失效（一次性）。
 static uint8_t  g_sleep_timer_minutes = 0U;
 
 static uint32_t now_ms(void)
 {
     return (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS);
+}
+
+// 读取 PCF85063 当前时间并换算为本地时间秒计数；RTC 无效时返回 false。
+static bool read_rtc_epoch(int64_t *out_epoch)
+{
+    if (out_epoch == nullptr) return false;
+    Pcf85063DateTime now = {};
+    bool valid = false;
+    if (pcf85063_get_datetime(&now, &valid) != ESP_OK || !valid) return false;
+    *out_epoch = clock_service_seconds_from_datetime(now);
+    return true;
+}
+
+// 深睡期间把面板供电 VCI_EN 拉低并保持，避免整晚维持面板点亮电流。
+// 本 SoC 支持单个 IO 的深睡保持（SOC_GPIO_SUPPORT_HOLD_SINGLE_IO_IN_DSLP=1），
+// gpio_hold_en 在 deep sleep 期间即生效，无需额外的全局 hold 开关。
+static void panel_power_hold_off(void)
+{
+    const gpio_num_t vci = static_cast<gpio_num_t>(FAKEPOD_LCD_VCI_EN);
+    gpio_set_level(vci, 0);
+    const esp_err_t ret = gpio_hold_en(vci);
+    if (ret != ESP_OK) {
+        ESP_LOGW(TAG, "VCI_EN保持低电平失败：%s；深睡期间面板可能仍供电",
+            esp_err_to_name(ret));
+    }
+}
+
+// 定时唤醒后解除面板供电保持，否则 display_init 无法重新拉高 VCI_EN。
+static void panel_power_hold_release(void)
+{
+    const esp_err_t ret = gpio_hold_dis(static_cast<gpio_num_t>(FAKEPOD_LCD_VCI_EN));
+    if (ret != ESP_OK) ESP_LOGW(TAG, "解除VCI_EN保持失败：%s", esp_err_to_name(ret));
+}
+
+// 进入 deep sleep。返回 false 表示定时唤醒使能失败，调用方需回退到 PMU 断电。
+static bool start_low_power_sleep(int64_t sleep_seconds)
+{
+    if (sleep_seconds < 1) sleep_seconds = 1;
+    const uint64_t wake_us =
+        static_cast<uint64_t>(sleep_seconds) * 1000000ULL + LOW_POWER_WAKE_MARGIN_US;
+    const esp_err_t ret = esp_sleep_enable_timer_wakeup(wake_us);
+    if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "RTC定时唤醒使能失败：%s", esp_err_to_name(ret));
+        return false;
+    }
+    panel_power_hold_off();
+    ESP_LOGW(TAG, "低功耗睡眠：%lld秒后由RTC定时器唤醒，PMIC保持供电",
+        static_cast<long long>(sleep_seconds));
+    esp_deep_sleep_start();   // 正常情况下不返回
+    return true;
 }
 
 static bool sleep_timer_minutes_valid(uint8_t minutes)
@@ -189,13 +262,31 @@ static esp_err_t shutdown_abort(esp_err_t reason, const char *detail)
     return reason;
 }
 
+// 已设置定时开机时的关机：PMIC 保持供电，SoC 进入 deep sleep，
+// 由内部 RTC 定时器在闹钟时刻唤醒。返回 false 表示没能入睡，调用方需回退到 PMU 断电。
+static bool enter_low_power_alarm_sleep(const Pcf85063DateTime &target)
+{
+    const int64_t target_epoch = clock_service_seconds_from_datetime(target);
+    int64_t sleep_seconds = LOW_POWER_SLEEP_CHUNK_S;
+    int64_t now_epoch = 0;
+    if (read_rtc_epoch(&now_epoch)) {
+        const int64_t remaining = target_epoch - now_epoch;
+        if (remaining < sleep_seconds) sleep_seconds = remaining;
+    }
+    if (sleep_seconds < 1) sleep_seconds = 1;
+
+    ESP_LOGW(TAG, "低功耗睡眠关机：PMU不断电，RTC定时器唤醒目标 %04u-%02u-%02u %02u:%02u:%02u",
+        target.year, target.month, target.day, target.hour, target.minute, target.second);
+    return start_low_power_sleep(sleep_seconds);   // 成功时不会返回
+}
+
 esp_err_t sleep_service_power_off_now(void)
 {
     if (g_entering) return ESP_ERR_INVALID_STATE;
     g_entering = true;
 
     const uint32_t shutdown_begin_ms = now_ms();
-    ESP_LOGW(TAG, "开始软件关机：保存现场后通过 AXP2101 关断电源，按电源键重新开机");
+    ESP_LOGW(TAG, "开始软件关机：保存现场后按是否设置定时开机选择低功耗睡眠或PMU断电");
     shutdown_ui_show();
     shutdown_before_power_off();
 
@@ -213,6 +304,11 @@ esp_err_t sleep_service_power_off_now(void)
         return shutdown_abort(alarm_ret, "定时开机设置失败，请检查RTC");
     }
 
+    // 有定时开机：本板没有 RTC INT 到主控，改用 SoC 内部 RTC 定时器唤醒，
+    // 因此 PMIC 必须保持供电（deep sleep），不能再走断电流程。
+    Pcf85063DateTime next_wake = {};
+    const bool has_alarm = clock_service_get_next_wake(&next_wake) == ESP_OK;
+
     if (lvgl_port_lock(300)) {
         display_set_output_enabled(false);
         lvgl_port_unlock();
@@ -220,8 +316,13 @@ esp_err_t sleep_service_power_off_now(void)
         display_set_output_enabled(false);
     }
 
-    // 给 NVS 落盘与面板 SLEEPIN 留出时间，再断电，避免写 flash 途中掉电。
+    // 给 NVS 落盘与面板 SLEEPIN 留出时间，再断电/入睡，避免写 flash 途中掉电。
     vTaskDelay(pdMS_TO_TICKS(300));
+
+    if (has_alarm && enter_low_power_alarm_sleep(next_wake)) {
+        return ESP_OK;   // deep sleep 不返回；仅失败时继续走 PMU 断电
+    }
+
     const esp_err_t ret = axp2101_power_off();
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "软件关机命令失败(%s)：恢复界面，可再次长按关机", esp_err_to_name(ret));
@@ -240,6 +341,68 @@ esp_err_t sleep_service_power_off_now(void)
     ESP_LOGE(TAG, "PMU断电命令已下发，%u毫秒内未断电：撤销定时开机并恢复界面",
         static_cast<unsigned>(POWER_OFF_CONFIRM_MS));
     return shutdown_abort(ESP_ERR_INVALID_STATE, "电源未能断开，请重试");
+}
+
+bool sleep_service_handle_deep_sleep_resume(void)
+{
+    // 只有 deep sleep 唤醒才可能来自低功耗睡眠；PMIC 断电后按键开机是 ESP_RST_POWERON。
+    // 注意：esp_sleep_get_wakeup_causes() 在本芯片上返回 UNDEFINED（复位原因不是
+    // RESET_REASON_CORE_DEEP_SLEEP），因此这里用 esp_reset_reason() 判定。
+    if (esp_reset_reason() != ESP_RST_DEEPSLEEP) return false;
+
+    // 提前醒来：只初始化 I2C0 与 RTC 读时间，不进入完整开机流程。
+    if (i2c_bus_init() != ESP_OK || pcf85063_init() != ESP_OK) {
+        ESP_LOGE(TAG, "深睡唤醒后RTC不可用：按普通开机继续");
+        panel_power_hold_release();
+        return false;
+    }
+
+    Pcf85063AlarmStatus alarm = {};
+    if (pcf85063_get_alarm_status(&alarm) != ESP_OK || !alarm.enabled) {
+        // 没有武装的 Alarm：不需要校对时间，按普通开机继续。
+        panel_power_hold_release();
+        return false;
+    }
+
+    // 唤醒目标来自 Alarm 寄存器（本板没有 RTC INT，Alarm 是唯一的持久目标信息）。
+    Pcf85063DateTime target = {};
+    int64_t target_epoch = 0;
+    if (clock_service_get_armed_alarm_target(&target, &target_epoch) != ESP_OK) {
+        panel_power_hold_release();
+        return false;
+    }
+    int64_t now_epoch = 0;
+    if (!read_rtc_epoch(&now_epoch)) {
+        panel_power_hold_release();
+        return false;
+    }
+
+    // 已到点：AF 置位或当前时间已过目标（后者保证 AF 异常时不会把设备困在睡眠里）。
+    if (alarm.flagged || now_epoch >= target_epoch) {
+        g_timer_wake_evidence = true;
+        panel_power_hold_release();
+        ESP_LOGI(TAG, "低功耗睡眠唤醒：已到闹钟时间（AF=%u，剩余=%lld秒），继续开机",
+            alarm.flagged ? 1U : 0U, static_cast<long long>(target_epoch - now_epoch));
+        return false;
+    }
+
+    // 还没到点：内部 RTC 定时器提前醒了，按剩余时间继续睡。
+    const int64_t remaining = target_epoch - now_epoch;
+    const int64_t chunk = remaining < LOW_POWER_SLEEP_CHUNK_S ? remaining : LOW_POWER_SLEEP_CHUNK_S;
+    ESP_LOGI(TAG, "低功耗睡眠分段唤醒：距离目标%lld秒，继续睡%lld秒",
+        static_cast<long long>(remaining), static_cast<long long>(chunk));
+    if (!start_low_power_sleep(chunk)) {
+        panel_power_hold_release();
+        return false;
+    }
+    return false;   // 不返回
+}
+
+bool sleep_service_take_timer_wake_evidence(void)
+{
+    const bool evidence = g_timer_wake_evidence;
+    g_timer_wake_evidence = false;
+    return evidence;
 }
 
 void sleep_service_update(void)

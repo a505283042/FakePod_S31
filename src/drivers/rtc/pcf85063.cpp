@@ -200,8 +200,24 @@ esp_err_t pcf85063_set_alarm(const Pcf85063DateTime *time)
     return ESP_OK;
 }
 
-esp_err_t pcf85063_init()
+esp_err_t pcf85063_get_alarm_time(Pcf85063DateTime *out_time)
 {
+    if (out_time == nullptr) return ESP_ERR_INVALID_ARG;
+    *out_time = {};
+    if (!g_ready || g_device == nullptr) return ESP_ERR_INVALID_STATE;
+
+    uint8_t data[ALARM_SIZE] = {};
+    const esp_err_t ret = i2c_bus_read_bytes(g_device, REG_ALARM_SECONDS, data, sizeof(data));
+    if (ret != ESP_OK) return ret;
+
+    out_time->second = bcd_to_dec(data[0] & 0x7FU);
+    out_time->minute = bcd_to_dec(data[1] & 0x7FU);
+    out_time->hour = bcd_to_dec(data[2] & 0x3FU);
+    out_time->day = bcd_to_dec(data[3] & 0x3FU);
+    return ESP_OK;
+}
+
+esp_err_t pcf85063_init(){
     if (g_ready) return ESP_OK;
 
     esp_err_t ret = i2c_bus_add_device(FAKEPOD_ADDR_PCF85063, &g_device);
