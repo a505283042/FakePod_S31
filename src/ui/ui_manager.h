@@ -19,6 +19,10 @@ enum class UiNasRestoreStage : uint8_t
 // 仅建立 LVGL 显示核心与黑色启动页；不依赖触摸、TF 卡或中文字体。
 esp_err_t ui_manager_bootstrap_init();
 
+// TF 卡挂载后、曲库扫描前预先把界面字体写入 Flash 缓存并设为全局 UI 字体。
+// 之后建库/更新曲库/设置等页面直接使用系统字体；字体就绪前仍回退内置字体。
+void ui_manager_preload_ui_font();
+
 // 初始化 CST820 输入、字体和完整业务界面；复用已经建立的 LVGL 显示核心。
 esp_err_t ui_manager_init();
 

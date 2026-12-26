@@ -799,7 +799,7 @@ static void create_network_page()
         lv_textarea_set_accepted_chars(g_ntp_textarea, kNtpAcceptedChars);
         lv_textarea_set_text(g_ntp_textarea, snapshot.server);
         lv_textarea_set_cursor_pos(g_ntp_textarea, LV_TEXTAREA_CURSOR_LAST);
-        lv_obj_set_style_text_font(g_ntp_textarea, lv_font_default(), 0);
+        lv_obj_set_style_text_font(g_ntp_textarea, font_manager_get_ui_font(), 0);
         lv_obj_set_style_text_color(g_ntp_textarea, lv_color_hex(kTextRgb), 0);
         lv_obj_set_style_bg_color(g_ntp_textarea, lv_color_hex(0x0E1726), 0);
         lv_obj_set_style_bg_opa(g_ntp_textarea, LV_OPA_COVER, 0);

@@ -26,7 +26,6 @@
 #include "display.h"
 #include "display_backend.h"
 #include "font/font_manager.h"
-#include "font/usb_service_font.h"
 #include "gesture/gesture_router.h"
 #include "input/touch_input.h"
 #include "lyrics/lyrics_view.h"
@@ -1110,6 +1109,13 @@ static void ui_touch_read_cb(lv_indev_t *indev, lv_indev_data_t *data)
         false, g_touch_last_x, g_touch_last_y, static_cast<uint32_t>(lv_tick_get()));
 }
 
+// 曲库、U 盘与设置等启动期页面在系统字体就绪后统一使用系统字体；
+// 仅当系统字体尚未加载（无卡/字体被删除）时才回退 LVGL 内置字体。
+static const lv_font_t *ui_manager_boot_font()
+{
+    return font_manager_is_ready() ? font_manager_get_ui_font() : lv_font_default();
+}
+
 static void ui_manager_apply_library_build_progress_locked(uint32_t scanned_count)
 {
     if (g_boot_status == nullptr || g_boot_root == nullptr) {
@@ -1129,7 +1135,7 @@ static void ui_manager_apply_library_build_progress_locked(uint32_t scanned_coun
     }
 
     lv_label_set_text(g_boot_status, status);
-    lv_obj_set_style_text_font(g_boot_status, usb_service_font_get(), 0);
+    lv_obj_set_style_text_font(g_boot_status, ui_manager_boot_font(), 0);
     lv_obj_set_style_text_color(g_boot_status, lv_color_hex(0xC7D5E8), 0);
     lv_obj_set_style_text_align(g_boot_status, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_set_style_text_line_space(g_boot_status, 6, 0);
@@ -1157,7 +1163,7 @@ static void ui_manager_apply_library_update_progress_locked(uint32_t added_count
     }
 
     lv_label_set_text(g_boot_status, status);
-    lv_obj_set_style_text_font(g_boot_status, usb_service_font_get(), 0);
+    lv_obj_set_style_text_font(g_boot_status, ui_manager_boot_font(), 0);
     lv_obj_set_style_text_color(g_boot_status, lv_color_hex(0xC7D5E8), 0);
     lv_obj_set_style_text_align(g_boot_status, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_set_style_text_line_space(g_boot_status, 6, 0);
@@ -1173,8 +1179,8 @@ static void ui_manager_font_cache_write_started()
     }
     if (g_boot_status != nullptr && g_boot_root != nullptr) {
         lv_label_set_text(g_boot_status, "Caching UI font...\nDo not power off");
-        // 主字体此时尚未就绪，使用固件内置服务字体；英文字符由其 LVGL fallback 显示。
-        lv_obj_set_style_text_font(g_boot_status, usb_service_font_get(), 0);
+        // 此时系统字体尚未就绪，复制提示只用 LVGL 内置字体与英文文案。
+        lv_obj_set_style_text_font(g_boot_status, lv_font_default(), 0);
         lv_obj_set_style_text_color(g_boot_status, lv_color_hex(0xC7D5E8), 0);
         lv_obj_set_style_text_align(g_boot_status, LV_TEXT_ALIGN_CENTER, 0);
         lv_obj_set_style_text_line_space(g_boot_status, 6, 0);
@@ -1183,6 +1189,27 @@ static void ui_manager_font_cache_write_started()
         lv_obj_invalidate(g_boot_root);
     }
     lvgl_port_unlock();
+}
+
+void ui_manager_preload_ui_font()
+{
+    if (font_manager_is_ready()) {
+        return;
+    }
+    if (!sdcard_is_mounted()) {
+        // USB MSC 服务模式不挂载 TF：字体已在 Flash 缓存里，直接 mmap，不回退 LVGL 字体。
+        const esp_err_t cache_ret = font_manager_init_flash_only();
+        if (cache_ret != ESP_OK) {
+            ESP_LOGW(TAG, "无 TF 卡且 Flash 字体缓存不可用：%s", esp_err_to_name(cache_ret));
+        }
+        return;
+    }
+
+    // 首次建立 Flash 缓存包含擦除/写入；启动页此时仍用内置字体提示，避免长时间黑屏。
+    const esp_err_t font_ret = font_manager_init(ui_manager_font_cache_write_started);
+    if (font_ret != ESP_OK) {
+        ESP_LOGW(TAG, "界面字体初始化失败，将使用 LVGL 默认字体：%s", esp_err_to_name(font_ret));
+    }
 }
 
 
@@ -1194,9 +1221,9 @@ static void ui_manager_apply_nas_restore_progress_locked(
         return;
     }
 
-    const lv_font_t *service_font = usb_service_font_get();
+    const lv_font_t *boot_font = ui_manager_boot_font();
     lv_label_set_text(g_boot_title, "NAS 音乐");
-    lv_obj_set_style_text_font(g_boot_title, service_font, 0);
+    lv_obj_set_style_text_font(g_boot_title, boot_font, 0);
     lv_obj_set_style_text_color(g_boot_title, lv_color_hex(0xFFFFFF), 0);
     lv_obj_align(g_boot_title, LV_ALIGN_CENTER, 0, -58);
 
@@ -1224,7 +1251,7 @@ static void ui_manager_apply_nas_restore_progress_locked(
     }
 
     lv_label_set_text(g_boot_status, status);
-    lv_obj_set_style_text_font(g_boot_status, service_font, 0);
+    lv_obj_set_style_text_font(g_boot_status, boot_font, 0);
     lv_obj_set_style_text_color(
         g_boot_status,
         lv_color_hex(stage == UiNasRestoreStage::Failed ? 0xD7B3B3 : 0xC7D5E8),
@@ -1549,17 +1576,10 @@ esp_err_t ui_manager_init()
         return ESP_ERR_INVALID_STATE;
     }
 
+    // 字体已在 TF 卡挂载后、曲库扫描前预加载；这里只是兜底（例如字体加载曾被跳过）。
     // 字体加载只访问 TF / Flash 缓存和字体结构，不需要持有 LVGL 锁。
-    // 尤其首次建立 Flash 缓存可能包含擦除/写入，放在锁外可避免启动页冻结和显示任务饥饿。
     const int64_t font_started_us = esp_timer_get_time();
-    if (sdcard_is_mounted()) {
-        const esp_err_t font_ret = font_manager_init(ui_manager_font_cache_write_started);
-        if (font_ret != ESP_OK) {
-            ESP_LOGW(TAG, "界面字体初始化失败，将使用 LVGL 默认字体：%s", esp_err_to_name(font_ret));
-        }
-    } else {
-        UI_BOOT_LOGI("TF 卡不可用，跳过界面字体加载并使用 LVGL 默认字体");
-    }
+    ui_manager_preload_ui_font();
     ui_font_ms = static_cast<uint32_t>((esp_timer_get_time() - font_started_us) / 1000);
 
     // 完整 UI 只补齐触摸、图片解码器和业务页面，不重新初始化 LVGL/Display。
@@ -1746,7 +1766,7 @@ bool ui_manager_show_library_build_complete(const MediaLibraryChangeSummary &cha
     }
 
     lv_label_set_text(g_boot_status, status);
-    lv_obj_set_style_text_font(g_boot_status, usb_service_font_get(), 0);
+    lv_obj_set_style_text_font(g_boot_status, ui_manager_boot_font(), 0);
     lv_obj_set_style_text_color(g_boot_status, lv_color_hex(0xA9D6B4), 0);
     lv_obj_set_style_text_align(g_boot_status, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_set_style_text_line_space(g_boot_status, 5, 0);
@@ -1832,7 +1852,7 @@ bool ui_manager_show_library_update_complete(const MediaLibraryChangeSummary &ch
     }
 
     lv_label_set_text(g_boot_status, status);
-    lv_obj_set_style_text_font(g_boot_status, usb_service_font_get(), 0);
+    lv_obj_set_style_text_font(g_boot_status, ui_manager_boot_font(), 0);
     lv_obj_set_style_text_color(g_boot_status, lv_color_hex(0xA9D6B4), 0);
     lv_obj_set_style_text_align(g_boot_status, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_set_style_text_line_space(g_boot_status, 5, 0);
@@ -1872,20 +1892,21 @@ bool ui_manager_show_usb_storage_service()
         return false;
     }
 
-    // 服务模式不会挂载 TF 卡，因此使用编译进 Flash 的精简中文字体。
-    // ASCII 的 USB 由该字体 fallback 到 LVGL 内置字体，汉字本身完全不依赖 /sdcard/FONTS。
-    const lv_font_t *service_font = usb_service_font_get();
-    lv_label_set_text(g_boot_title, "USB 磁盘模式");
-    lv_obj_set_style_text_font(g_boot_title, service_font, 0);
+    // 服务模式不挂载 TF 卡，但界面字体已从 Flash 字体缓存 mmap 恢复，继续用系统字体；
+    // 只有缓存确实不可用时才退回 LVGL 内置字体（英文文案）。
+    const bool font_ready = font_manager_is_ready();
+    const lv_font_t *page_font = font_ready ? font_manager_get_ui_font() : lv_font_default();
+    lv_label_set_text(g_boot_title, font_ready ? "USB 磁盘模式" : "USB Disk Mode");
+    lv_obj_set_style_text_font(g_boot_title, page_font, 0);
     lv_obj_set_style_text_color(g_boot_title, lv_color_hex(0xFFFFFF), 0);
     lv_obj_align(g_boot_title, LV_ALIGN_CENTER, 0, -62);
 
     lv_label_set_text(
         g_boot_status,
-        "可在电脑上访问存储卡\n"
-        "请先安全弹出后再关机\n"
-        "下次开机恢复串口模式");
-    lv_obj_set_style_text_font(g_boot_status, service_font, 0);
+        font_ready
+            ? "可在电脑上访问存储卡\n请先安全弹出后再关机\n下次开机恢复串口模式"
+            : "Storage card is available on your computer\nEject it safely before powering off\nSerial mode resumes on next boot");
+    lv_obj_set_style_text_font(g_boot_status, page_font, 0);
     lv_obj_set_style_text_color(g_boot_status, lv_color_hex(0xC7D5E8), 0);
     lv_obj_set_style_text_align(g_boot_status, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_set_style_text_line_space(g_boot_status, 8, 0);

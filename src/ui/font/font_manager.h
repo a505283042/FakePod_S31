@@ -12,6 +12,10 @@ using FontManagerCacheWriteCallback = void (*)();
 // 字体优先使用 Flash fontcache mmap；缓存不可用时回退到 TF -> PSRAM。
 esp_err_t font_manager_init(FontManagerCacheWriteCallback cache_write_callback = nullptr);
 
+// 无 TF 卡时（USB MSC 服务模式）直接从 Flash 字体缓存恢复界面字体。
+// 只校验缓存头中的字体名与度量，不做 TF 源文件 stat/mtime 校验。
+esp_err_t font_manager_init_flash_only();
+
 // 获取当前 UI 字体。
 // 如果界面字体初始化失败，则自动返回 LVGL 默认字体。
 const lv_font_t *font_manager_get_ui_font();

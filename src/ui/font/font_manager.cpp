@@ -767,6 +767,26 @@ static void font_manager_store_cached_metrics()
     g_font_cache_metrics_valid = true;
 }
 
+// 把已经载入的字体数据发布为 LVGL 字体对象；TF 与 Flash 缓存两条来源共用。
+static void font_manager_publish_font()
+{
+    g_ui_font = {};
+    g_ui_font.get_glyph_dsc = font_manager_get_glyph_dsc_cb;
+    g_ui_font.get_glyph_bitmap = font_manager_get_glyph_bitmap_cb;
+    g_ui_font.release_glyph = nullptr;
+    g_ui_font.line_height = g_context.line_height;
+    g_ui_font.base_line = g_context.base_line;
+    g_ui_font.subpx = LV_FONT_SUBPX_NONE;
+    g_ui_font.kerning = LV_FONT_KERNING_NONE;
+    g_ui_font.underline_position = -2;
+    g_ui_font.underline_thickness = 1;
+    g_ui_font.dsc = &g_context;
+    // 所有正文/菜单只使用当前界面字体；Symbol 图标由页面显式使用 lv_font_default()。
+    // 不再让正文缺字时偷偷切换成 LVGL 西文字体。
+    g_ui_font.fallback = nullptr;
+    g_ui_font.user_data = nullptr;
+}
+
 esp_err_t font_manager_init(FontManagerCacheWriteCallback cache_write_callback)
 {
     if (g_ready) {
@@ -869,21 +889,7 @@ esp_err_t font_manager_init(FontManagerCacheWriteCallback cache_write_callback)
     }
     const uint32_t metrics_ms = static_cast<uint32_t>((esp_timer_get_time() - metrics_started_us) / 1000);
 
-    g_ui_font = {};
-    g_ui_font.get_glyph_dsc = font_manager_get_glyph_dsc_cb;
-    g_ui_font.get_glyph_bitmap = font_manager_get_glyph_bitmap_cb;
-    g_ui_font.release_glyph = nullptr;
-    g_ui_font.line_height = g_context.line_height;
-    g_ui_font.base_line = g_context.base_line;
-    g_ui_font.subpx = LV_FONT_SUBPX_NONE;
-    g_ui_font.kerning = LV_FONT_KERNING_NONE;
-    g_ui_font.underline_position = -2;
-    g_ui_font.underline_thickness = 1;
-    g_ui_font.dsc = &g_context;
-    // 所有正文/菜单只使用当前界面字体；Symbol 图标由页面显式使用 lv_font_default()。
-    // 不再让正文缺字时偷偷切换成 LVGL 西文字体。
-    g_ui_font.fallback = nullptr;
-    g_ui_font.user_data = nullptr;
+    font_manager_publish_font();
 
     g_ready = true;
     const size_t psram_after = heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
@@ -899,6 +905,93 @@ esp_err_t font_manager_init(FontManagerCacheWriteCallback cache_write_callback)
         static_cast<unsigned>((psram_before - psram_after) / 1024U),
         static_cast<unsigned>(psram_after / 1024U));
 
+    return ESP_OK;
+}
+
+esp_err_t font_manager_init_flash_only()
+{
+    if (g_ready) {
+        return ESP_OK;
+    }
+
+    DeviceSettingsSnapshot settings = {};
+    (void)device_settings_get_snapshot(&settings);
+    if (settings.ui_font_file[0] == '\0') {
+        ESP_LOGW(TAG, "未保存界面字体文件名，无法从 Flash 缓存恢复");
+        return ESP_ERR_INVALID_STATE;
+    }
+    const size_t name_length = strnlen(settings.ui_font_file, FONT_FILENAME_MAX);
+    if (name_length == 0U || name_length >= sizeof(g_selected_font_file)) {
+        return ESP_ERR_INVALID_SIZE;
+    }
+    memcpy(g_selected_font_file, settings.ui_font_file, name_length + 1U);
+    (void)snprintf(
+        g_font_path, sizeof(g_font_path), "%s/%s", FONT_DIRECTORY, g_selected_font_file);
+
+    const esp_partition_t *partition = esp_partition_find_first(
+        ESP_PARTITION_TYPE_DATA,
+        ESP_PARTITION_SUBTYPE_ANY,
+        FONT_CACHE_PARTITION_LABEL);
+    if (partition == nullptr) {
+        return ESP_ERR_NOT_FOUND;
+    }
+
+    // 服务模式没有 TF 卡，无法校验源文件 mtime；只认缓存头里的字体名与完整度量。
+    FontCacheHeader header = {};
+    esp_err_t ret = esp_partition_read(partition, 0U, &header, sizeof(header));
+    if (ret != ESP_OK) {
+        return ret;
+    }
+    if (header.magic != FONT_CACHE_MAGIC ||
+        header.version != FONT_CACHE_VERSION ||
+        header.font_size == 0U ||
+        header.font_name_hash != font_manager_filename_hash(g_selected_font_file) ||
+        !font_manager_cache_metrics_sane(header)) {
+        ESP_LOGW(TAG, "Flash 字体缓存不可用（未命中或缺度量），本次无法使用系统字体");
+        return ESP_ERR_NOT_FOUND;
+    }
+    if (FONT_CACHE_DATA_OFFSET + static_cast<size_t>(header.font_size) > partition->size) {
+        return ESP_ERR_INVALID_SIZE;
+    }
+
+    const void *mapped = nullptr;
+    esp_partition_mmap_handle_t mmap_handle = 0;
+    ret = esp_partition_mmap(
+        partition,
+        FONT_CACHE_DATA_OFFSET,
+        header.font_size,
+        ESP_PARTITION_MMAP_DATA,
+        &mapped,
+        &mmap_handle);
+    if (ret != ESP_OK || mapped == nullptr) {
+        return ret != ESP_OK ? ret : ESP_FAIL;
+    }
+
+    g_font_cache_partition = partition;
+    g_font_cache_mmap_handle = mmap_handle;
+    g_font_cache_header = header;
+    g_font_cache_mapped = true;
+    g_font_cache_metrics_valid = true;
+    g_context.data = static_cast<const uint8_t *>(mapped);
+    g_context.size = static_cast<size_t>(header.font_size);
+    g_context.line_height = static_cast<int32_t>(header.line_height);
+    g_context.base_line = static_cast<int32_t>(header.base_line);
+    g_context.baseline_y = g_context.line_height - g_context.base_line;
+
+    ret = font_manager_validate_format();
+    if (ret != ESP_OK) {
+        esp_partition_munmap(g_font_cache_mmap_handle);
+        g_font_cache_mapped = false;
+        g_context = {};
+        return ret;
+    }
+
+    font_manager_publish_font();
+    g_ready = true;
+    ESP_LOGI(TAG, "无 TF 卡：界面字体从 Flash 缓存恢复（%s，%u KB，行高=%ld）",
+        g_selected_font_file,
+        static_cast<unsigned>(g_context.size / 1024U),
+        static_cast<long>(g_context.line_height));
     return ESP_OK;
 }
 

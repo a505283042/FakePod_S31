@@ -43,6 +43,13 @@ static bool g_boot_nas_sync_deferred_logged = false;
 static TickType_t g_boot_nas_sync_due_tick = 0;
 static constexpr TickType_t BOOT_NAS_SYNC_POLL_INTERVAL = pdMS_TO_TICKS(1000);
 
+// 开机 Wi-Fi 自动连接补连：冷启动时路由器/DHCP 可能比设备就绪慢，
+// 首连失败不能当成“本次开机不联网”，按 5 秒间隔补连，最多 6 次。
+static uint8_t g_boot_wifi_retry_remaining = 0U;
+static TickType_t g_boot_wifi_retry_due_tick = 0;
+static constexpr TickType_t BOOT_WIFI_RETRY_INTERVAL = pdMS_TO_TICKS(5000);
+static constexpr uint8_t BOOT_WIFI_RETRY_MAX = 6U;
+
 // READY 后的一次性启动若碰到 NO_MEM/I2C 瞬态错误，不应让可选服务永久失效。
 // 这里只补启动已证明幂等的轻量服务；App 注册、GPIO按键等带注册副作用的模块不在此重试。
 static constexpr TickType_t OPTIONAL_SERVICE_HEALTH_INTERVAL = pdMS_TO_TICKS(2000);
@@ -147,6 +154,51 @@ static void runtime_boot_nas_sync_update()
     }
 }
 
+// 已保存 Wi-Fi 的开机补连：仅在本次开机保存状态为“Wi-Fi=开”时武装，
+// 连上、用户关闭 Wi-Fi、或次数用尽后立即停止，不影响运行期手动切换。
+static void runtime_boot_wifi_retry_update()
+{
+    if (g_boot_wifi_retry_remaining == 0U) return;
+    if (usb_storage_service_blocks_normal_runtime()) {
+        g_boot_wifi_retry_remaining = 0U;
+        return;
+    }
+    const TickType_t now = xTaskGetTickCount();
+    if (!runtime_tick_due(now, g_boot_wifi_retry_due_tick)) return;
+    g_boot_wifi_retry_due_tick = now + BOOT_WIFI_RETRY_INTERVAL;
+
+    DeviceSettingsSnapshot settings = {};
+    if (!device_settings_get_snapshot(&settings) || !settings.wifi_enabled) {
+        g_boot_wifi_retry_remaining = 0U;  // 用户已关闭 Wi-Fi，停止补连。
+        return;
+    }
+    WifiServiceSnapshot wifi = {};
+    if (!wifi_service_get_snapshot(&wifi)) {
+        g_boot_wifi_retry_remaining = 0U;
+        return;
+    }
+    if (wifi.connected) {
+        g_boot_wifi_retry_remaining = 0U;  // 已连上，后续交给 Wi-Fi 服务自身的掉线恢复。
+        return;
+    }
+    if (wifi.transition_running) return;   // 正在切换，等下一轮再判断。
+    if (!wifi_service_has_credentials()) {
+        g_boot_wifi_retry_remaining = 0U;
+        return;
+    }
+
+    --g_boot_wifi_retry_remaining;
+    const esp_err_t ret = wifi_service_connect_saved(false);
+    if (ret == ESP_OK) {
+        g_boot_nas_sync_pending = true;
+        ESP_LOGI(TAG, "开机Wi-Fi补连：第%u/%u次尝试已保存网络",
+            static_cast<unsigned>(BOOT_WIFI_RETRY_MAX - g_boot_wifi_retry_remaining),
+            static_cast<unsigned>(BOOT_WIFI_RETRY_MAX));
+    } else if (ret != ESP_ERR_INVALID_STATE) {
+        ESP_LOGW(TAG, "开机Wi-Fi补连任务启动失败：%s", esp_err_to_name(ret));
+    }
+}
+
 static AudioOutputMode runtime_audio_output_mode(DeviceAudioOutputMode mode)
 {
     switch (mode) {
@@ -181,6 +233,7 @@ void system_runtime_update()
         clock_service_update();
         ble_remote_service_update();
         runtime_boot_nas_sync_update();
+        runtime_boot_wifi_retry_update();
         runtime_optional_service_health_update();
         return;
     }
@@ -292,9 +345,24 @@ void system_runtime_update()
                     if (current_wifi.connected) {
                         ESP_LOGI(TAG,
                             "开机无线策略：NAS启动恢复阶段已完成Wi-Fi连接和索引预检；不重复连接/不重复检查");
+                    } else if (current_wifi.transition_running) {
+                        ESP_LOGI(TAG,
+                            "开机无线策略：NAS启动恢复阶段的Wi-Fi连接仍在进行，等待其自行收口");
+                    } else if (wifi_ret == ESP_OK && wifi_service_has_credentials()) {
+                        // 冷启动时路由器可能还没就绪，预检这一次失败不能代表本次开机不再联网；
+                        // 否则已保存的网络会一直停在未连接状态，必须 READY 后再补一次。
+                        const esp_err_t retry_ret = wifi_service_connect_saved(false);
+                        if (retry_ret == ESP_OK) {
+                            g_boot_nas_sync_pending = true;
+                            ESP_LOGI(TAG,
+                                "开机无线策略：启动预检未连上，READY后重试已保存Wi-Fi；NAS索引将在Wi-Fi就绪后检查一次");
+                        } else {
+                            ESP_LOGW(TAG, "开机Wi-Fi重试任务启动失败：%s",
+                                esp_err_to_name(retry_ret));
+                        }
                     } else {
                         ESP_LOGW(TAG,
-                            "开机无线策略：NAS启动恢复阶段已完成本次Wi-Fi尝试但未连接；不在READY后重复尝试");
+                            "开机无线策略：启动预检未连上且无有效凭据；本次不联网");
                     }
                 } else if (wifi_ret == ESP_OK && wifi_service_has_credentials()) {
                     const esp_err_t connect_ret = wifi_service_connect_saved(true);
@@ -315,6 +383,12 @@ void system_runtime_update()
                     brownout_guard && settings_snapshot.wifi_enabled ? "开(欠压保护跳过)"
                                                                      : "关",
                     settings_snapshot.ble_enabled ? "开" : "关");
+            }
+            // 本次开机保存状态为 Wi-Fi=开时，为已保存网络预留补连预算（最多 6 次）。
+            if (settings_snapshot.wifi_enabled && !brownout_guard &&
+                wifi_ret == ESP_OK && wifi_service_has_credentials()) {
+                g_boot_wifi_retry_remaining = BOOT_WIFI_RETRY_MAX;
+                g_boot_wifi_retry_due_tick = xTaskGetTickCount() + BOOT_WIFI_RETRY_INTERVAL;
             }
 
             const esp_err_t brightness_ret =

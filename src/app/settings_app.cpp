@@ -24,7 +24,6 @@
 #include "bt_audio_avrc.h"
 #include "device_settings.h"
 #include "font/font_manager.h"
-#include "font/usb_service_font.h"
 #include "gesture/gesture_router.h"
 #include "persistent_state.h"
 #include "player_control.h"
@@ -1411,22 +1410,23 @@ static bool show_usb_runtime_overlay()
     lv_obj_clear_flag(g_usb_overlay, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_add_flag(g_usb_overlay, LV_OBJ_FLAG_CLICKABLE);
 
-    const lv_font_t *service_font = usb_service_font_get();
+    // U 盘页面统一使用系统字体：字体已 mmap 在 Flash 缓存分区，不依赖已卸载的 TF 卡。
+    const lv_font_t *page_font = font_manager_get_ui_font();
 
     lv_obj_t *title = lv_label_create(g_usb_overlay);
     if (title != nullptr) {
         lv_label_set_text(title, "USB 磁盘模式");
-        lv_obj_set_style_text_font(title, service_font, 0);
+        lv_obj_set_style_text_font(title, page_font, 0);
         lv_obj_set_style_text_color(title, lv_color_hex(0xFFFFFF), 0);
         lv_obj_align(title, LV_ALIGN_CENTER, 0, -54);
     }
 
-    // ASCII built-in font remains available while the TF card is unmounted.
+    // 传输速度行沿用系统字体，与其余 U 盘文案保持一致。
     g_usb_overlay_speed_mbps = 0U;
     g_usb_overlay_speed = lv_label_create(g_usb_overlay);
     if (g_usb_overlay_speed != nullptr) {
         lv_label_set_text(g_usb_overlay_speed, "USB --");
-        lv_obj_set_style_text_font(g_usb_overlay_speed, lv_font_default(), 0);
+        lv_obj_set_style_text_font(g_usb_overlay_speed, page_font, 0);
         lv_obj_set_style_text_color(g_usb_overlay_speed, lv_color_hex(0x79B9FF), 0);
         lv_obj_align(g_usb_overlay_speed, LV_ALIGN_CENTER, 0, -106);
     }
@@ -1434,7 +1434,7 @@ static bool show_usb_runtime_overlay()
     g_usb_overlay_status = lv_label_create(g_usb_overlay);
     if (g_usb_overlay_status != nullptr) {
         lv_label_set_text(g_usb_overlay_status, "存储卡开启");
-        lv_obj_set_style_text_font(g_usb_overlay_status, service_font, 0);
+        lv_obj_set_style_text_font(g_usb_overlay_status, page_font, 0);
         lv_obj_set_style_text_color(g_usb_overlay_status, lv_color_hex(0xBFD1E8), 0);
         lv_obj_set_style_text_align(g_usb_overlay_status, LV_TEXT_ALIGN_CENTER, 0);
         lv_obj_set_style_text_line_space(g_usb_overlay_status, 8, 0);
@@ -1461,7 +1461,7 @@ static bool show_usb_runtime_overlay()
         lv_obj_t *action_label = lv_label_create(g_usb_overlay_action);
         if (action_label != nullptr) {
             lv_label_set_text(action_label, "恢复");
-            lv_obj_set_style_text_font(action_label, service_font, 0);
+            lv_obj_set_style_text_font(action_label, page_font, 0);
             lv_obj_set_style_text_color(action_label, lv_color_hex(0xFFFFFF), 0);
             lv_obj_center(action_label);
         }
@@ -2641,10 +2641,10 @@ static void create_wifi_password_page()
         lv_textarea_set_one_line(g_wifi_password_textarea, true);
         // WPA 密码最长 63 字符；开放网络留空即可。
         lv_textarea_set_max_length(g_wifi_password_textarea, 63);
-        // 输入框使用 LVGL 西文字体（ASCII 全覆盖），所以不能把中文提示塞进 placeholder，
-        // 否则会显示成方块；提示改用下面的中文字体标签。
+        // 输入框与其它页面统一使用系统字体；ASCII 由字体本身覆盖，
+        // 中文提示仍放在输入框下方，避免方块字。
         lv_textarea_set_cursor_pos(g_wifi_password_textarea, LV_TEXTAREA_CURSOR_LAST);
-        lv_obj_set_style_text_font(g_wifi_password_textarea, lv_font_default(), 0);
+        lv_obj_set_style_text_font(g_wifi_password_textarea, font_manager_get_ui_font(), 0);
         lv_obj_set_style_text_color(g_wifi_password_textarea, lv_color_hex(kHeaderRgb), 0);
         lv_obj_set_style_bg_color(g_wifi_password_textarea, lv_color_hex(0x0E1726), 0);
         lv_obj_set_style_bg_opa(g_wifi_password_textarea, LV_OPA_COVER, 0);

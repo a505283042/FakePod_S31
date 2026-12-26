@@ -4862,26 +4862,27 @@ void player_home_create(lv_obj_t *screen)
     lv_label_set_long_mode(g_title, LV_LABEL_LONG_DOT);
     lv_obj_set_size(g_title, 388, 34);
     lv_obj_set_style_text_align(g_title, LV_TEXT_ALIGN_CENTER, 0);
-    lv_obj_align(g_title, LV_ALIGN_TOP_MID, 0, 26);
+    // 顶部 0~50px 留给日期/星期、视觉模式按钮与时钟这一行，正文整体下移 26px。
+    lv_obj_align(g_title, LV_ALIGN_TOP_MID, 0, 52);
 
     g_artist = player_home_create_label(
         g_overlay, "", lv_color_hex(0xD6DAE0), font_manager_get_ui_font());
     lv_label_set_long_mode(g_artist, LV_LABEL_LONG_DOT);
     lv_obj_set_size(g_artist, 380, 30);
     lv_obj_set_style_text_align(g_artist, LV_TEXT_ALIGN_CENTER, 0);
-    lv_obj_align(g_artist, LV_ALIGN_TOP_MID, 0, 61);
+    lv_obj_align(g_artist, LV_ALIGN_TOP_MID, 0, 87);
 
     g_track_info = player_home_create_label(
         g_overlay, "", lv_color_hex(0x9CA6B4), font_manager_get_ui_font());
     lv_label_set_long_mode(g_track_info, LV_LABEL_LONG_DOT);
     lv_obj_set_size(g_track_info, 410, 28);
     lv_obj_set_style_text_align(g_track_info, LV_TEXT_ALIGN_CENTER, 0);
-    lv_obj_align(g_track_info, LV_ALIGN_TOP_MID, 0, 94);
+    lv_obj_align(g_track_info, LV_ALIGN_TOP_MID, 0, 120);
 
     // P1.5.3.2R.10：播放控制整体再下移约12px，让顶部信息、播放区、进度区之间留白更均匀。
     // R.9 的 74/94px 真实按钮和触摸面积保持不变，只把内部 Transport 图标明显放大。
     g_prev_button = player_home_create_round_button(g_overlay, 74, LV_SYMBOL_PREV);
-    lv_obj_align(g_prev_button, LV_ALIGN_TOP_MID, -98, 157);
+    lv_obj_align(g_prev_button, LV_ALIGN_TOP_MID, -98, 183);
     lv_obj_t *prev_symbol = lv_obj_get_child(g_prev_button, 0);
     if (prev_symbol != nullptr) {
         lv_obj_add_flag(prev_symbol, LV_OBJ_FLAG_HIDDEN);
@@ -4890,7 +4891,7 @@ void player_home_create(lv_obj_t *screen)
     lv_obj_add_event_cb(g_prev_button, player_home_prev_cb, LV_EVENT_CLICKED, nullptr);
 
     g_play_button = player_home_create_round_button(g_overlay, 94, LV_SYMBOL_PLAY);
-    lv_obj_align(g_play_button, LV_ALIGN_TOP_MID, 0, 147);
+    lv_obj_align(g_play_button, LV_ALIGN_TOP_MID, 0, 173);
     lv_obj_set_style_bg_opa(g_play_button, 225, 0);
     g_play_symbol = lv_obj_get_child(g_play_button, 0);
     if (g_play_symbol != nullptr) {
@@ -4901,7 +4902,7 @@ void player_home_create(lv_obj_t *screen)
     lv_obj_add_event_cb(g_play_button, player_home_play_cb, LV_EVENT_CLICKED, nullptr);
 
     g_next_button = player_home_create_round_button(g_overlay, 74, LV_SYMBOL_NEXT);
-    lv_obj_align(g_next_button, LV_ALIGN_TOP_MID, 98, 157);
+    lv_obj_align(g_next_button, LV_ALIGN_TOP_MID, 98, 183);
     lv_obj_t *next_symbol = lv_obj_get_child(g_next_button, 0);
     if (next_symbol != nullptr) {
         lv_obj_add_flag(next_symbol, LV_OBJ_FLAG_HIDDEN);
@@ -4914,7 +4915,7 @@ void player_home_create(lv_obj_t *screen)
     ui_common_lock_object(g_progress);
     lv_obj_add_flag(g_progress, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_set_size(g_progress, 340, 10);
-    lv_obj_align(g_progress, LV_ALIGN_TOP_MID, 0, 264);
+    lv_obj_align(g_progress, LV_ALIGN_TOP_MID, 0, 290);
     lv_slider_set_range(g_progress, 0, kProgressScale);
     lv_slider_set_value(g_progress, 0, LV_ANIM_OFF);
     lv_obj_set_style_radius(g_progress, LV_RADIUS_CIRCLE, LV_PART_MAIN);
@@ -4942,25 +4943,25 @@ void player_home_create(lv_obj_t *screen)
         g_overlay, "0:00", lv_color_hex(0xE7E9ED), font_manager_get_ui_font());
     lv_obj_set_size(g_current_time, 110, 28);
     lv_obj_set_style_text_align(g_current_time, LV_TEXT_ALIGN_LEFT, 0);
-    lv_obj_align(g_current_time, LV_ALIGN_TOP_MID, -115, 279);
+    lv_obj_align(g_current_time, LV_ALIGN_TOP_MID, -115, 305);
 
     g_total_time = player_home_create_label(
         g_overlay, "0:00", lv_color_hex(0xE7E9ED), font_manager_get_ui_font());
     lv_obj_set_size(g_total_time, 110, 28);
     lv_obj_set_style_text_align(g_total_time, LV_TEXT_ALIGN_RIGHT, 0);
-    lv_obj_align(g_total_time, LV_ALIGN_TOP_MID, 115, 279);
+    lv_obj_align(g_total_time, LV_ALIGN_TOP_MID, 115, 305);
 
     // 底部固定为：模式图标 / 音量条 / 音量图标。
     // 模式和音量入口都扩大到 60x60，直接扩大触摸面积；音量图标仍是纵向调节的显式开关。
     g_loop_button = player_home_create_mode_button(g_overlay);
-    lv_obj_set_pos(g_loop_button, 48, 346);
+    lv_obj_set_pos(g_loop_button, 48, 372);
     lv_obj_add_event_cb(g_loop_button, player_home_loop_cb, LV_EVENT_CLICKED, nullptr);
 
     g_volume_slider = lv_slider_create(g_overlay);
     ui_common_lock_object(g_volume_slider);
     lv_obj_remove_flag(g_volume_slider, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_set_size(g_volume_slider, 214, 9);
-    lv_obj_set_pos(g_volume_slider, 123, 374);
+    lv_obj_set_pos(g_volume_slider, 123, 400);
     lv_slider_set_range(g_volume_slider, 0, 100);
     lv_slider_set_value(g_volume_slider, 80, LV_ANIM_OFF);
     lv_obj_set_style_radius(g_volume_slider, LV_RADIUS_CIRCLE, LV_PART_MAIN);
@@ -4978,7 +4979,7 @@ void player_home_create(lv_obj_t *screen)
     // 视觉模式入口：文字缩写为「磁带」「封面」，放在这一行的中间。
     g_visual_mode_button = player_home_create_pill_button(
         g_overlay, 96, 42, "磁带", &g_visual_mode_label);
-    lv_obj_set_pos(g_visual_mode_button, 182, 404);
+    lv_obj_set_pos(g_visual_mode_button, 182, 8);
     lv_obj_set_style_bg_opa(g_visual_mode_button, 46, 0);
     // 视觉仍保持 96x42，命中区向四周扩 12px，避免小按钮难点。
     lv_obj_set_ext_click_area(g_visual_mode_button, 12);
@@ -4990,7 +4991,7 @@ void player_home_create(lv_obj_t *screen)
     if (g_overlay_clock_label != nullptr) {
         lv_obj_set_width(g_overlay_clock_label, 152);
         lv_obj_set_height(g_overlay_clock_label, 42);
-        lv_obj_set_pos(g_overlay_clock_label, 20, 404);
+        lv_obj_set_pos(g_overlay_clock_label, 20, 8);
         lv_obj_set_style_text_align(g_overlay_clock_label, LV_TEXT_ALIGN_LEFT, 0);
     }
     g_overlay_date_label = player_home_create_label(
@@ -4998,7 +4999,7 @@ void player_home_create(lv_obj_t *screen)
     if (g_overlay_date_label != nullptr) {
         lv_obj_set_width(g_overlay_date_label, 120);
         lv_obj_set_height(g_overlay_date_label, 42);
-        lv_obj_set_pos(g_overlay_date_label, 320, 404);
+        lv_obj_set_pos(g_overlay_date_label, 320, 8);
         lv_obj_set_style_text_align(g_overlay_date_label, LV_TEXT_ALIGN_RIGHT, 0);
     }
     if (g_overlay_clock_timer == nullptr) {
@@ -5012,7 +5013,7 @@ void player_home_create(lv_obj_t *screen)
     // BLE 或 Wi-Fi 开启时显示对应图标，运行期尚未 Ready 时用半透明提示；两者都关闭则隐藏。
     // 音量胶囊为 120x28，保证 100% 完整显示，并把实际点击范围再向四周额外扩大 8px。
     lv_obj_t *volume_status = player_home_create_pill_button(g_overlay, 120, 28, "80%", &g_volume_label);
-    lv_obj_set_pos(volume_status, 86, 319);
+    lv_obj_set_pos(volume_status, 86, 345);
     lv_obj_set_ext_click_area(volume_status, 8);
     lv_obj_add_event_cb(volume_status, player_home_volume_status_draw_cb, LV_EVENT_DRAW_MAIN, nullptr);
     lv_obj_set_size(g_volume_label, 80, 28);
@@ -5021,13 +5022,13 @@ void player_home_create(lv_obj_t *screen)
     lv_obj_add_event_cb(volume_status, player_home_mute_cb, LV_EVENT_CLICKED, nullptr);
 
     g_wireless_status = player_home_create_wireless_status(g_overlay);
-    lv_obj_set_pos(g_wireless_status, 216, 319);
+    lv_obj_set_pos(g_wireless_status, 216, 345);
 
     g_battery_status = player_home_create_battery_status(g_overlay);
-    lv_obj_set_pos(g_battery_status, 254, 319);
+    lv_obj_set_pos(g_battery_status, 254, 345);
 
     g_volume_mode_button = player_home_create_volume_mode_button(g_overlay);
-    lv_obj_set_pos(g_volume_mode_button, 352, 346);
+    lv_obj_set_pos(g_volume_mode_button, 352, 372);
     lv_obj_add_event_cb(g_volume_mode_button, player_home_volume_mode_cb, LV_EVENT_CLICKED, nullptr);
 
     AudioStateSnapshot snapshot = {};

@@ -117,7 +117,6 @@ idf_component_register(
         "ui/input/touch_input.cpp"
         "ui/gesture/gesture_router.cpp"
         "ui/font/font_manager.cpp"
-        "ui/font/usb_service_font.cpp"
         "ui/search/pinyin_initial.cpp"
         "ui/search/search_key_builder.cpp"
         "ui/lyrics/lyrics_service.cpp"

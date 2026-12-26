@@ -691,6 +691,10 @@ static void boot_state_update()
             sdcard_debug_list_root();
 #endif
 
+            // 字体先于曲库扫描写入 Flash 缓存：首次/换字体只在这里耗时一次，
+            // 随后的建库、更新曲库、U 盘与设置页全部使用系统字体。
+            ui_manager_preload_ui_font();
+
 
             g_state =
                 BootState::ScanMediaLibrary;
@@ -949,6 +953,9 @@ static void boot_state_update()
                 break;
             }
 
+            // 服务模式不会初始化 TF，但字体缓存分区可用：先从 Flash 恢复系统字体，
+            // 让 USB 服务页仍使用系统字体，而不是退回 LVGL 内置字体。
+            ui_manager_preload_ui_font();
             (void)ui_manager_show_usb_storage_service();
             g_state = BootState::UsbStorageService;
             ESP_LOGI(TAG, "USB服务模式就绪：跳过触摸/音频/媒体库/完整UI；下次开机恢复串口模式");
